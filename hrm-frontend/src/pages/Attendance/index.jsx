@@ -40,7 +40,9 @@ const Attendance = () => {
     date_from: '',
     date_to: '',
     status: '',
+    employee_id: '',
   });
+  const [teamEmployees, setTeamEmployees] = useState([]);
 
   const [pagination, setPagination] = useState({
     currentPage: 1,
@@ -89,6 +91,13 @@ const Attendance = () => {
     }
   }, []);
 
+  useEffect(() => {
+    if (!canViewAll) return;
+    attendanceService.getTeamEmployees()
+      .then((res) => setTeamEmployees(Array.isArray(res?.data) ? res.data : []))
+      .catch(() => setTeamEmployees([]));
+  }, [canViewAll]);
+
   const fetchHistory = useCallback(async (page = 1) => {
     try {
       setLoading(true);
@@ -98,6 +107,7 @@ const Attendance = () => {
       if (filters.status) params.status = filters.status;
       if (activeTab === 'all' && canViewAll) {
         params.scope = 'all';
+        if (filters.employee_id) params.employee_id = filters.employee_id;
       } else {
         params.scope = 'mine';
       }
@@ -522,12 +532,30 @@ const Attendance = () => {
               </CustomSelect>
             </div>
 
+            {activeTab === 'all' && canViewAll && (
+              <div className="filter-group">
+                <label className="filter-label">Employee</label>
+                <CustomSelect
+                  value={filters.employee_id}
+                  onChange={(e) => setFilters({ ...filters, employee_id: e.target.value })}
+                  className="filter-select"
+                >
+                  <option value="">All Team Employees</option>
+                  {teamEmployees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.first_name} {emp.last_name} ({emp.employee_code})
+                    </option>
+                  ))}
+                </CustomSelect>
+              </div>
+            )}
+
             <div style={{ display: 'flex', gap: '0.5rem', alignSelf: 'flex-end', marginBottom: '0.25rem' }}>
               <button
                 type="button"
                 className="btn-secondary"
                 style={{ fontSize: '0.85rem' }}
-                onClick={() => setFilters({ date_from: '', date_to: '', status: '' })}
+                onClick={() => setFilters({ date_from: '', date_to: '', status: '', employee_id: '' })}
               >
                 Reset
               </button>

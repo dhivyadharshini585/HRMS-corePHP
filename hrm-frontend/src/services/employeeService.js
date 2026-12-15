@@ -84,6 +84,31 @@ export const updateReportingRelationship = async (payload, options = {}) => {
   return response.data;
 };
 
+export const downloadBulkEmployeeTemplate = async () => {
+  const response = await api.get('/employees/bulk-template', { responseType: 'blob' });
+  return response.data;
+};
+
+export const previewBulkEmployeeImport = async (file, onUploadProgress) => {
+  const formData = new FormData();
+  formData.append('file', file);
+  const response = await api.post('/employees/bulk-preview', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    onUploadProgress,
+  });
+  return response.data;
+};
+
+export const confirmBulkEmployeeImport = async (rows) => {
+  const response = await api.post('/employees/bulk-import', { rows });
+  return response.data;
+};
+
+export const retryBulkActivationEmails = async (employeeIds) => {
+  const response = await api.post('/employees/bulk-retry-emails', { employee_ids: employeeIds });
+  return response.data;
+};
+
 export default {
   getEmployees,
   getEmployee,

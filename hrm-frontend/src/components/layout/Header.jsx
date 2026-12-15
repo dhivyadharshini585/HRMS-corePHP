@@ -1,9 +1,12 @@
+import { useNavigate } from 'react-router-dom';
 import { IconMenu } from '../common/Icons';
 import NotificationDropdown from '../notifications/NotificationDropdown';
 import GlobalSearch from './GlobalSearch';
 import { useAuthContext } from '../../context/AuthContext';
+import { ROUTES } from '../../constants/routes';
 
 export default function Header({ toggleMobileMenu }) {
+  const navigate = useNavigate();
   const { user, logout, getPrimaryRole } = useAuthContext();
 
   return (
@@ -32,6 +35,14 @@ export default function Header({ toggleMobileMenu }) {
             <span className="user-name">{user?.name || 'User'}</span>
             <span className="user-role">{getPrimaryRole()}</span>
           </div>
+          <button
+            type="button"
+            className="header-logout"
+            onClick={() => navigate(ROUTES.CHANGE_PASSWORD)}
+            style={{ backgroundColor: '#E6F6F5', color: '#12345A', border: '1px solid #0FA6A6' }}
+          >
+            Change Password
+          </button>
           <button className="header-logout" onClick={logout}>Logout</button>
         </div>
       </div>

@@ -443,10 +443,67 @@ export default function EmployeeView() {
               <span className="detail-value">{employee.work_location || 'Headquarters'}</span>
             </div>
             <div className="detail-item">
+              <span className="detail-label">Business Unit</span>
+              <span className="detail-value">{employee.business_unit || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">Grade</span>
+              <span className="detail-value">{employee.grade || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">Mobile Test ID</span>
+              <span className="detail-value">{employee.mobile_test_id || '-'}</span>
+            </div>
+            <div className="detail-item">
               <span className="detail-label">Assigned Shift</span>
               <span className="detail-value">
                 {employee.current_shift ? `${employee.current_shift.name} (${employee.current_shift.start_time?.substring(0, 5)} - ${employee.current_shift.end_time?.substring(0, 5)})` : employee.shift ? `${employee.shift.name} (${employee.shift.start_time?.substring(0, 5)} - ${employee.shift.end_time?.substring(0, 5)})` : (employee.work_shift || 'Standard Day Shift')}
               </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Statutory & Benefits Information */}
+        <div className="detail-card" style={{ gridColumn: '1 / -1' }}>
+          <h3 style={{ fontSize: '1.125rem', fontWeight: 600, marginBottom: '1rem', color: 'var(--text-primary)', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem' }}>
+            Statutory &amp; Benefits Information
+          </h3>
+          <div className="detail-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' }}>
+            <div className="detail-item">
+              <span className="detail-label">UAN</span>
+              <span className="detail-value">{employee.demo_uan || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">PF Member</span>
+              <span className="detail-value">{employee.pf_member || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">PF Contribution Basis</span>
+              <span className="detail-value">{employee.pf_contribution_basis || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">ESI Member</span>
+              <span className="detail-value">{employee.esi_member || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">Gratuity Eligible</span>
+              <span className="detail-value">{employee.gratuity_eligible || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">PAN</span>
+              <span className="detail-value">{employee.demo_pan || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">Masked Aadhaar</span>
+              <span className="detail-value">{employee.masked_aadhaar || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">Masked Bank Account</span>
+              <span className="detail-value">{employee.masked_bank_account || '-'}</span>
+            </div>
+            <div className="detail-item">
+              <span className="detail-label">IFSC Code</span>
+              <span className="detail-value">{employee.demo_ifsc || '-'}</span>
             </div>
           </div>
         </div>

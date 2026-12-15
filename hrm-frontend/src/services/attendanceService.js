@@ -10,6 +10,11 @@ export const getAttendanceList = async (params = {}) => {
   return response.data;
 };
 
+export const getTeamEmployees = async () => {
+  const response = await api.get('/attendance/team-employees');
+  return response.data;
+};
+
 export const checkIn = async (data = {}) => {
   const response = await api.post('/attendance/check-in', data);
   return response.data;
@@ -67,6 +72,7 @@ export const escalateAttendanceCorrection = async (id, reason) => {
 export const attendanceService = {
   getTodayState,
   getAttendanceList,
+  getTeamEmployees,
   checkIn,
   checkOut,
   submitAttendanceCorrection,

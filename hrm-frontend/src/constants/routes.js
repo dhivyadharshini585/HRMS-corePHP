@@ -4,6 +4,8 @@ export const ROUTES = {
   FORGOT_PASSWORD: '/forgot-password',
   ADMIN_RECOVERY: '/admin-recovery',
   ADMIN_RESET_PASSWORD: '/admin-reset-password',
+  RESET_PASSWORD: '/reset-password',
+  CHANGE_PASSWORD: '/change-password',
   VERIFY_RECOVERY_EMAIL: '/verify-recovery-email',
   SECURITY_SETTINGS: '/settings/security',
   DASHBOARD: '/',
