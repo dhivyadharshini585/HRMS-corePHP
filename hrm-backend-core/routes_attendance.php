@@ -460,167 +460,203 @@ Router::post('/api/attendance/check-out', function() {
 
  */
 
+Router::get('/api/attendance/team-employees', function() {
+    $user = Auth::user();
+    $db = Database::getConnection();
+
+    $user_role = $user['role'] ?? '';
+    $userRoles = $user['roles'] ?? [];
+    $user_employee_id = $user['employee_id'] ?? null;
+
+    $is_admin = in_array($user_role, ['Super Admin', 'HR Admin', 'HR Executive'], true)
+        || in_array('Super Admin', $userRoles, true)
+        || in_array('HR Admin', $userRoles, true)
+        || in_array('HR Executive', $userRoles, true);
+
+    $is_manager = ($user_role === 'Manager' || in_array('Manager', $userRoles, true));
+
+    if (!$is_admin && !$is_manager) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: You do not have permission to view team employees.']);
+        return;
+    }
+
+    if ($is_admin) {
+        $stmt = $db->query("
+            SELECT id, first_name, last_name, employee_code
+            FROM employees
+            WHERE deleted_at IS NULL
+            ORDER BY first_name ASC, last_name ASC
+        ");
+        echo json_encode(['data' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        return;
+    }
+
+    if (empty($user_employee_id)) {
+        echo json_encode(['data' => []]);
+        return;
+    }
+
+    $teamIds = getEmployeeDescendantIds($db, (int)$user_employee_id);
+    if (empty($teamIds)) {
+        echo json_encode(['data' => []]);
+        return;
+    }
+
+    $placeholders = implode(',', array_fill(0, count($teamIds), '?'));
+    $stmt = $db->prepare("
+        SELECT id, first_name, last_name, employee_code
+        FROM employees
+        WHERE id IN ($placeholders) AND deleted_at IS NULL
+        ORDER BY first_name ASC, last_name ASC
+    ");
+    $stmt->execute($teamIds);
+    echo json_encode(['data' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+});
+
 Router::get('/api/attendance', function() {
 
     $user = Auth::user();
 
     $db = Database::getConnection();
 
-
-
-    $user_role = $user['role'];
-
-    $user_employee_id = $user['employee_id'];
-
+    $user_role = $user['role'] ?? '';
+    $user_employee_id = $user['employee_id'] ?? null;
     $userRoles = $user['roles'] ?? [];
+
     $is_admin = in_array($user_role, ['Super Admin', 'HR Admin', 'HR Executive'], true)
         || in_array('Super Admin', $userRoles, true)
         || in_array('HR Admin', $userRoles, true)
         || in_array('HR Executive', $userRoles, true);
 
-    $is_manager = (($user_role === 'Manager' || in_array('Manager', $userRoles, true)) && !empty($user_employee_id));
+    $is_manager = ($user_role === 'Manager' || in_array('Manager', $userRoles, true));
 
-
-
+    $scope = $_GET['scope'] ?? null;
     $employee_id_filter = $_GET['employee_id'] ?? null;
+    $start_date = $_GET['date_from'] ?? ($_GET['start_date'] ?? null);
+    $end_date = $_GET['date_to'] ?? ($_GET['end_date'] ?? null);
+    $status_filter = $_GET['status'] ?? null;
+    $page = max(1, (int)($_GET['page'] ?? 1));
+    $per_page = min(100, max(1, (int)($_GET['per_page'] ?? 15)));
 
-    $start_date = $_GET['start_date'] ?? null;
-
-    $end_date = $_GET['end_date'] ?? null;
-
-
-
-    $query = "
-
-        SELECT a.*, e.first_name, e.last_name, e.employee_code
-
-        FROM attendances a
-
-        JOIN employees e ON a.employee_id = e.id
-
-        WHERE 1=1
-
-    ";
-
+    $where = " WHERE 1=1 ";
     $params = [];
 
-
-
-    // RBAC Scoping
-
-    if ($is_admin) {
-
-        if (!empty($employee_id_filter) && is_numeric($employee_id_filter)) {
-
-            $query .= " AND a.employee_id = ?";
-
-            $params[] = (int)$employee_id_filter;
-
-        }
-
-    } elseif ($is_manager) {
-
-        if (!empty($employee_id_filter) && is_numeric($employee_id_filter)) {
-
-            $target_id = (int)$employee_id_filter;
-
-            if ($target_id === (int)$user_employee_id) {
-
-                $query .= " AND a.employee_id = ?";
-
-                $params[] = $target_id;
-
-            } else {
-
-                $query .= " AND a.employee_id = ? AND a.employee_id IN (SELECT id FROM employees WHERE manager_id = ?)";
-
-                $params[] = $target_id;
-
-                $params[] = (int)$user_employee_id;
-
-            }
-
-        } else {
-
-            $query .= " AND (a.employee_id = ? OR a.employee_id IN (SELECT id FROM employees WHERE manager_id = ?))";
-
-            $params[] = (int)$user_employee_id;
-
-            $params[] = (int)$user_employee_id;
-
-        }
-
-    } else {
-
+    if ($scope === 'mine') {
         if (empty($user_employee_id)) {
-
-            echo json_encode(['data' => []]);
-
+            echo json_encode(['data' => [], 'current_page' => 1, 'last_page' => 1, 'total' => 0]);
             return;
-
+        }
+        $where .= " AND a.employee_id = ?";
+        $params[] = (int)$user_employee_id;
+    } elseif ($is_admin) {
+        if (!empty($employee_id_filter) && is_numeric($employee_id_filter)) {
+            $where .= " AND a.employee_id = ?";
+            $params[] = (int)$employee_id_filter;
+        }
+    } elseif ($is_manager) {
+        if (empty($user_employee_id)) {
+            echo json_encode(['data' => [], 'current_page' => 1, 'last_page' => 1, 'total' => 0]);
+            return;
         }
 
-        $query .= " AND a.employee_id = ?";
+        // Complete reporting hierarchy (all direct and indirect reportees) derived from authenticated user
+        $teamIds = getEmployeeDescendantIds($db, (int)$user_employee_id);
 
+        if (!empty($employee_id_filter) && is_numeric($employee_id_filter)) {
+            $target_id = (int)$employee_id_filter;
+            if (!in_array($target_id, $teamIds, true)) {
+                http_response_code(403);
+                echo json_encode(['message' => 'Unauthorized: Employee is outside your reporting hierarchy.']);
+                return;
+            }
+            $where .= " AND a.employee_id = ?";
+            $params[] = $target_id;
+        } else {
+            if (empty($teamIds)) {
+                echo json_encode(['data' => [], 'current_page' => 1, 'last_page' => 1, 'total' => 0]);
+                return;
+            }
+            $placeholders = implode(',', array_fill(0, count($teamIds), '?'));
+            $where .= " AND a.employee_id IN ($placeholders)";
+            foreach ($teamIds as $tid) {
+                $params[] = (int)$tid;
+            }
+        }
+    } else {
+        if ($scope === 'all') {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: You do not have permission to view team attendance.']);
+            return;
+        }
+        if (!empty($employee_id_filter) && is_numeric($employee_id_filter) && (int)$employee_id_filter !== (int)$user_employee_id) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: You can only view your own attendance records.']);
+            return;
+        }
+        if (empty($user_employee_id)) {
+            echo json_encode(['data' => [], 'current_page' => 1, 'last_page' => 1, 'total' => 0]);
+            return;
+        }
+        $where .= " AND a.employee_id = ?";
         $params[] = (int)$user_employee_id;
-
     }
-
-
 
     if (!empty($start_date)) {
-
-        $query .= " AND a.attendance_date >= ?";
-
+        $where .= " AND a.attendance_date >= ?";
         $params[] = $start_date;
-
     }
-
     if (!empty($end_date)) {
-
-        $query .= " AND a.attendance_date <= ?";
-
+        $where .= " AND a.attendance_date <= ?";
         $params[] = $end_date;
-
+    }
+    if (!empty($status_filter)) {
+        $where .= " AND a.status = ?";
+        $params[] = $status_filter;
     }
 
+    $countStmt = $db->prepare("
+        SELECT COUNT(*)
+        FROM attendances a
+        JOIN employees e ON a.employee_id = e.id AND e.deleted_at IS NULL
+        $where
+    ");
+    $countStmt->execute($params);
+    $total = (int)$countStmt->fetchColumn();
+    $lastPage = max(1, (int)ceil($total / $per_page));
+    $page = min($page, $lastPage);
+    $offset = ($page - 1) * $per_page;
 
-
-    $query .= " ORDER BY a.attendance_date DESC, a.check_in DESC";
-
-
+    $query = "
+        SELECT a.*, e.first_name, e.last_name, e.employee_code
+        FROM attendances a
+        JOIN employees e ON a.employee_id = e.id AND e.deleted_at IS NULL
+        $where
+        ORDER BY a.attendance_date DESC, a.check_in DESC
+        LIMIT $per_page OFFSET $offset
+    ";
 
     $stmt = $db->prepare($query);
-
     $stmt->execute($params);
-
     $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-
-
     $data = [];
-
     foreach ($records as $row) {
-
         $row['employee'] = [
-
             'id' => $row['employee_id'],
-
             'first_name' => $row['first_name'],
-
             'last_name' => $row['last_name'],
-
             'employee_code' => $row['employee_code']
-
         ];
-
         $data[] = $row;
-
     }
 
-
-
-    echo json_encode(['data' => $data]);
+    echo json_encode([
+        'data' => $data,
+        'current_page' => $page,
+        'last_page' => $lastPage,
+        'total' => $total,
+    ]);
 
 });
 

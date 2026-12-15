@@ -12,8 +12,10 @@ import Register from '../pages/Auth/Register';
 import ForgotPassword from '../pages/Auth/ForgotPassword';
 import AdminRecovery from '../pages/Auth/AdminRecovery';
 import AdminResetPassword from '../pages/Auth/AdminResetPassword';
+import ResetPassword from '../pages/Auth/ResetPassword';
 import VerifyRecoveryEmail from '../pages/Auth/VerifyRecoveryEmail';
 import SecuritySettings from '../pages/Settings/SecuritySettings';
+import ChangePassword from '../pages/Settings/ChangePassword';
 
 // Module pages
 import Dashboard from '../pages/Dashboard';
@@ -73,6 +75,9 @@ export const router = createBrowserRouter([
     ]
   },
 
+  // Public self-service password reset page (works logged in or logged out)
+  { path: ROUTES.RESET_PASSWORD, element: <ResetPassword /> },
+
   // Module routes (wrapped in AppLayout and protected)
   {
     element: <ProtectedRoute />, // Base protection: Must be logged in
@@ -88,6 +93,9 @@ export const router = createBrowserRouter([
 
           // ORGANIZATION CHART: all six roles
           { path: ROUTES.ORG_CHART, element: <OrganizationChart /> },
+
+          // SELF-SERVICE CHANGE PASSWORD: all authenticated roles
+          { path: ROUTES.CHANGE_PASSWORD, element: <ChangePassword /> },
 
           // SECURITY SETTINGS: Super Admin, HR Admin
           {
