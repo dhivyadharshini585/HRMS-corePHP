@@ -3,15 +3,15 @@ import '../../styles/auth.css';
 export default function AuthLayout({ children }) {
   return (
     <div className="auth-page">
-      <main className="auth-card" aria-label="BSmartHR by BENIEVA authentication">
+      <main className="auth-card" aria-label="PEARLO authentication">
         <section className="auth-brand-panel">
           <div className="auth-brand-glow auth-brand-glow-one" />
           <div className="auth-brand-glow auth-brand-glow-two" />
           <div className="auth-brand-content">
             <div className="auth-logo-card">
               <img
-                src="/assets/bsmarthr-logo.jpg"
-                alt="BSmartHR by BENIEVA"
+                src="/assets/company-logo.jpg"
+                alt="PEARLO - Your People, All in one Place"
                 className="auth-logo-img"
               />
             </div>

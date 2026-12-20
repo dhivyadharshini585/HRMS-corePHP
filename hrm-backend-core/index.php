@@ -811,6 +811,117 @@ Router::get('/api/me/profile', function() {
     }
 });
 
+Router::get('/api/dashboard/summary', function() {
+    $caller = Auth::user();
+    $db = Database::getConnection();
+
+    $roles = $caller['roles'] ?? [];
+    $isSuperAdmin = in_array('Super Admin', $roles, true);
+    $isHrAdmin = in_array('HR Admin', $roles, true);
+
+    if (!$isSuperAdmin && !$isHrAdmin) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Dashboard access is restricted to Super Admin and HR Admin.']);
+        return;
+    }
+
+    // Also verify dashboard.view permission in DB for non-Super Admin roles
+    if (!$isSuperAdmin) {
+        $permStmt = $db->prepare("
+            SELECT 1
+            FROM permissions p
+            JOIN role_has_permissions rhp ON rhp.permission_id = p.id
+            JOIN model_has_roles mhr ON mhr.role_id = rhp.role_id
+            WHERE mhr.model_id = :user_id
+              AND mhr.model_type = 'App\\\\Models\\\\User'
+              AND p.name = 'dashboard.view'
+            LIMIT 1
+        ");
+        $permStmt->execute(['user_id' => (int)$caller['user_id']]);
+        if (!$permStmt->fetchColumn()) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Missing dashboard.view permission.']);
+            return;
+        }
+    }
+
+    // Employees with department
+    $empRows = $db->query("
+        SELECT e.id, e.first_name, e.last_name, e.date_of_joining AS join_date, e.created_at,
+               d.id AS dept_id, d.name AS dept_name
+        FROM employees e
+        LEFT JOIN departments d ON e.department_id = d.id
+        WHERE e.deleted_at IS NULL
+        ORDER BY e.id DESC
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    $employees = array_map(function($r) {
+        return [
+            'id' => $r['id'],
+            'first_name' => $r['first_name'],
+            'last_name' => $r['last_name'],
+            'join_date' => $r['join_date'],
+            'created_at' => $r['created_at'],
+            'department' => $r['dept_id'] ? ['id' => $r['dept_id'], 'name' => $r['dept_name']] : null,
+        ];
+    }, $empRows);
+
+    // Today's attendance stats
+    $today = date('Y-m-d');
+    $totalEmployees = count($employees);
+    $attStmt = $db->prepare("
+        SELECT status, COUNT(*) AS cnt
+        FROM attendances
+        WHERE attendance_date = :today
+        GROUP BY status
+    ");
+    $attStmt->execute(['today' => $today]);
+    $present = 0; $leave = 0; $absent = 0; $remote = 0;
+    foreach ($attStmt->fetchAll(PDO::FETCH_ASSOC) as $a) {
+        $st = strtolower((string)$a['status']);
+        $cnt = (int)$a['cnt'];
+        if ($st === 'present' || $st === 'late' || $st === 'half day') $present += $cnt;
+        elseif ($st === 'on leave') $leave += $cnt;
+        elseif ($st === 'absent') $absent += $cnt;
+        elseif ($st === 'remote') $remote += $cnt;
+    }
+
+    // Leave requests
+    $leaves = $db->query("
+        SELECT lr.id, lr.status, lt.name AS leave_type
+        FROM leave_requests lr
+        LEFT JOIN leave_types lt ON lr.leave_type_id = lt.id
+        ORDER BY lr.id DESC
+        LIMIT 200
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    // Job openings
+    $jobOpenings = $db->query("SELECT id, title, status FROM job_openings WHERE deleted_at IS NULL ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
+
+    // Recent audit logs
+    $auditLogs = $db->query("SELECT id, action, entity_type AS module, created_at FROM audit_logs ORDER BY id DESC LIMIT 5")->fetchAll(PDO::FETCH_ASSOC);
+
+    // Departments
+    $departments = $db->query("SELECT id, name FROM departments ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
+
+    echo json_encode([
+        'employees' => $employees,
+        'attendance' => [
+            'stats' => [
+                'present' => $present,
+                'leave' => $leave,
+                'absent' => $absent,
+                'remote' => $remote,
+                'total' => $totalEmployees,
+            ],
+        ],
+        'leaves' => $leaves,
+        'job_openings' => $jobOpenings,
+        'audit_logs' => $auditLogs,
+        'departments' => $departments,
+    ]);
+});
+
 // Include Module Routes
 require_once __DIR__ . '/routes_leave.php';
 require_once __DIR__ . '/routes_payroll.php';

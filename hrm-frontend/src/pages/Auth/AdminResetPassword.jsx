@@ -101,7 +101,7 @@ export default function AdminResetPassword() {
           Reset Admin Password
         </h2>
         <p style={{ fontSize: '13px', lineHeight: '20px', fontWeight: 400, color: '#64748B', marginTop: '0.5rem' }}>
-          Choose a new secure password for your BSmartHR administrator account.
+          Choose a new secure password for your PEARLO administrator account.
         </p>
       </div>
 

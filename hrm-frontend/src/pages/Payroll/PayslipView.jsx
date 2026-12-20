@@ -46,11 +46,10 @@ export default function PayslipView() {
       <div className="detail-card printable-area" style={{ padding: 'var(--space-8)' }}>
         <div style={{ textAlign: 'center', marginBottom: 'var(--space-8)', borderBottom: '1px solid var(--border-color)', paddingBottom: 'var(--space-4)' }}>
           <img
-            src="/assets/bsmarthr-logo.jpg"
-            alt="BSmartHR by BENIEVA"
+            src="/assets/company-logo.jpg"
+            alt="PEARLO - Your People, All in one Place"
             style={{ width: '190px', maxWidth: '100%', height: 'auto', objectFit: 'contain', display: 'block', margin: '0 auto 0.5rem' }}
           />
-          <h2 style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--brand-navy)', letterSpacing: '0.03em', margin: '0 0 var(--space-2) 0' }}>BSmartHR by BENIEVA</h2>
           <h3 style={{ fontSize: '1.15rem', fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>Payslip for {payroll.month}/{payroll.year}</h3>
         </div>
 

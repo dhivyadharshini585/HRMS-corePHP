@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import AuthLayout from '../../components/auth/AuthLayout';
 import { ROUTES } from '../../constants/routes';
+import { getDefaultRouteForRoles } from '../../config/roleConfig';
 import { useAuthContext } from '../../context/AuthContext';
 
 export default function Login() {
@@ -38,9 +39,11 @@ export default function Login() {
     setApiError('');
 
     try {
-      await login({ email: email.trim(), password });
-      const target = location.state?.from?.pathname || ROUTES.DASHBOARD;
-      navigate(target, { replace: true });
+      const authenticatedUser = await login({ email: email.trim(), password });
+      const defaultRoute = getDefaultRouteForRoles(authenticatedUser?.roles);
+      const fromPath = location.state?.from?.pathname;
+      const canAccessFrom = fromPath && (fromPath !== ROUTES.DASHBOARD || defaultRoute === ROUTES.DASHBOARD);
+      navigate(canAccessFrom ? fromPath : defaultRoute, { replace: true });
     } catch (error) {
       const response = error.response;
       if (response?.status === 422) {
@@ -64,7 +67,7 @@ export default function Login() {
     <AuthLayout>
       <div className="auth-heading">
         <h2>Welcome back</h2>
-        <p>Sign in to access your BSmartHR account.<br className="desktop-break" /> Use the credentials provided by your organization.</p>
+        <p>Sign in to access your PEARLO account.<br className="desktop-break" /> Use the credentials provided by your organization.</p>
       </div>
 
       {location.state?.message && <div className="auth-alert auth-alert-success">{location.state.message}</div>}

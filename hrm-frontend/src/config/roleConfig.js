@@ -72,7 +72,6 @@ export const ROLE_NAVIGATION = {
     { path: ROUTES.SECURITY_SETTINGS, label: 'Security Settings', iconName: 'IconShield' },
   ],
   'HR Executive': [
-    { path: ROUTES.DASHBOARD, label: 'Dashboard', iconName: 'IconDashboard' },
     { path: ROUTES.EMPLOYEES, label: 'Employees', iconName: 'IconUsers' },
     { path: ROUTES.ORG_CHART, label: 'Org Chart', iconName: 'IconUsers' },
     { path: ROUTES.DEPARTMENTS, label: 'Departments', iconName: 'IconFolder' },
@@ -98,7 +97,6 @@ export const ROLE_NAVIGATION = {
     { path: ROUTES.HOLIDAYS, label: 'Holidays', iconName: 'IconCalendar' },
   ],
   'Manager': [
-    { path: ROUTES.DASHBOARD, label: 'Dashboard', iconName: 'IconDashboard' },
     { path: ROUTES.EMPLOYEES, label: 'My Team', iconName: 'IconUsers' },
     { path: ROUTES.TEAM_REQUESTS, label: 'Team Requests', iconName: 'IconBriefcase' },
     { path: ROUTES.ORG_CHART, label: 'Org Chart', iconName: 'IconUsers' },
@@ -123,7 +121,6 @@ export const ROLE_NAVIGATION = {
     { path: ROUTES.HOLIDAYS, label: 'Holidays', iconName: 'IconCalendar' },
   ],
   'Employee': [
-    { path: ROUTES.DASHBOARD, label: 'Dashboard', iconName: 'IconDashboard' },
     { path: ROUTES.EMPLOYEE_ME, label: 'My Profile', iconName: 'IconUsers' },
     { path: ROUTES.ORG_CHART, label: 'Org Chart', iconName: 'IconUsers' },
     { path: ROUTES.ATTENDANCE, label: 'My Attendance', iconName: 'IconCalendar' },
@@ -141,14 +138,22 @@ export const ROLE_NAVIGATION = {
     { path: ROUTES.HOLIDAYS, label: 'Holidays', iconName: 'IconCalendar' },
   ],
   'Finance/Payroll Admin': [
-    { path: ROUTES.DASHBOARD, label: 'Dashboard', iconName: 'IconDashboard' },
+    { path: ROUTES.PAYROLL, label: 'Payroll', iconName: 'IconRupee' },
     { path: ROUTES.EMPLOYEES, label: 'Employees', iconName: 'IconUsers' },
     { path: ROUTES.ORG_CHART, label: 'Org Chart', iconName: 'IconUsers' },
-    { path: ROUTES.PAYROLL, label: 'Payroll', iconName: 'IconRupee' },
     { path: ROUTES.TIMESHEETS, label: 'Timesheets', iconName: 'IconClock' },
     { path: ROUTES.AUDIT_LOGS, label: 'Audit Logs', iconName: 'IconShield' },
   ],
 };
+
+export function getDefaultRouteForRoles(roles = []) {
+  const roleList = Array.isArray(roles) ? roles : Object.values(roles || {});
+  if (roleList.includes('Super Admin') || roleList.includes('HR Admin')) {
+    return ROUTES.DASHBOARD;
+  }
+  const primary = roleList[0] || 'Employee';
+  return ROLE_NAVIGATION[primary]?.[0]?.path || ROUTES.EMPLOYEE_ME;
+}
 
 export const DASHBOARD_SECTIONS = {
   'Super Admin': [

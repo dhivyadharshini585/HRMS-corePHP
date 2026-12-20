@@ -17,13 +17,13 @@ export default function Header({ toggleMobileMenu }) {
         </button>
         <div className="header-brand-box">
           <img
-            src="/assets/bsmarthr-logo.jpg"
-            alt="BSmartHR by BENIEVA"
+            src="/assets/company-logo.jpg"
+            alt="PEARLO - Your People, All in one Place"
             className="header-brand-img"
           />
         </div>
         <div className="header-divider" aria-hidden="true" />
-        <div className="header-title">BSmartHR Portal</div>
+        <div className="header-title">HRMS PORTAL</div>
         <GlobalSearch />
       </div>
 

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { AlertTriangle, X } from 'lucide-react';
 import leaveService from '../../services/leaveService';
 import { getEmployees } from '../../services/employeeService';
 import { useAuthContext } from '../../context/AuthContext';
@@ -13,6 +14,7 @@ const Leave = () => {
   const [leaveTypes, setLeaveTypes] = useState([]);
   const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [balancesLoading, setBalancesLoading] = useState(true);
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
 
@@ -27,8 +29,23 @@ const Leave = () => {
 
   // Apply Leave Modal State
   const [isApplyModalOpen, setIsApplyModalOpen] = useState(false);
+  const [modalError, setModalError] = useState('');
+  const [hasInteractedWithApplyForm, setHasInteractedWithApplyForm] = useState(false);
+  const [isInsufficientWarningVisible, setIsInsufficientWarningVisible] = useState(false);
   const [isLeaveTypeDropdownOpen, setIsLeaveTypeDropdownOpen] = useState(false);
+  const [applyBalances, setApplyBalances] = useState([]);
+  const [applyBalancesLoading, setApplyBalancesLoading] = useState(false);
+  const [applyBalancesError, setApplyBalancesError] = useState(false);
+  const [loadedApplyBalanceYear, setLoadedApplyBalanceYear] = useState(null);
   const dropdownRef = useRef(null);
+  const warningTimerRef = useRef(null);
+
+  const clearInsufficientWarningTimer = useCallback(() => {
+    if (warningTimerRef.current) {
+      clearTimeout(warningTimerRef.current);
+      warningTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (event) => {
@@ -71,11 +88,14 @@ const Leave = () => {
   const [statusFilter, setStatusFilter] = useState('');
 
   const fetchBalances = useCallback(async () => {
+    setBalancesLoading(true);
     try {
       const data = await leaveService.getLeaveBalances();
       setBalances(data.data || []);
     } catch (err) {
       console.error('Failed to fetch leave balances', err);
+    } finally {
+      setBalancesLoading(false);
     }
   }, []);
 
@@ -131,14 +151,153 @@ const Leave = () => {
     return Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
   };
 
-  // Get selected leave type balance
+  const toNumericId = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+  };
+
+  const getYearFromDateString = (dateStr) => {
+    if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+    const parsedYear = Number(dateStr.slice(0, 4));
+    return Number.isInteger(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 ? parsedYear : null;
+  };
+
+  const applyFromYear = getYearFromDateString(applyFormData.from_date);
+
+  useEffect(() => {
+    if (!isApplyModalOpen || applyFromYear === null) {
+      return undefined;
+    }
+
+    let isCancelled = false;
+    setApplyBalances([]);
+    setLoadedApplyBalanceYear(null);
+    setApplyBalancesError(false);
+    setApplyBalancesLoading(true);
+
+    leaveService
+      .getLeaveBalances({ year: applyFromYear })
+      .then((data) => {
+        if (isCancelled) return;
+        setApplyBalances(Array.isArray(data?.data) ? data.data : []);
+        setLoadedApplyBalanceYear(applyFromYear);
+      })
+      .catch((err) => {
+        if (isCancelled) return;
+        console.error('Failed to fetch leave balances for selected year', err);
+        setApplyBalances([]);
+        setApplyBalancesError(true);
+      })
+      .finally(() => {
+        if (isCancelled) return;
+        setApplyBalancesLoading(false);
+      });
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [isApplyModalOpen, applyFromYear]);
+
+  const isApplyBalancesReady = Boolean(
+    isApplyModalOpen &&
+    !balancesLoading &&
+    applyFromYear !== null &&
+    !applyBalancesLoading &&
+    !applyBalancesError &&
+    loadedApplyBalanceYear === applyFromYear
+  );
+
+  // Get selected leave type balance for the selected leave year
   const getSelectedTypeBalance = () => {
-    if (!applyFormData.leave_type_id) return null;
-    const bal = balances.find(b => b.leave_type_id === parseInt(applyFormData.leave_type_id, 10));
-    return bal ? bal.remaining_days : null;
+    if (!isApplyBalancesReady) return null;
+    const selectedTypeId = toNumericId(applyFormData.leave_type_id);
+    if (selectedTypeId === null) return null;
+    const bal = applyBalances.find(b => toNumericId(b?.leave_type_id) === selectedTypeId);
+    if (!bal || bal.remaining_days === null || bal.remaining_days === undefined || bal.remaining_days === '') {
+      return null;
+    }
+    const remaining = Number(bal.remaining_days);
+    return Number.isFinite(remaining) ? remaining : null;
+  };
+
+  const selectedTypeId = toNumericId(applyFormData.leave_type_id);
+  const selectedLeaveType = selectedTypeId === null
+    ? undefined
+    : leaveTypes.find(t => toNumericId(t?.id) === selectedTypeId);
+  const requestedDays = calculateDays();
+  const selectedBalance = getSelectedTypeBalance();
+  const isUnpaidSelected = Boolean(
+    selectedLeaveType && (selectedLeaveType.is_unpaid === true || Number(selectedLeaveType.is_unpaid) === 1)
+  );
+  // Treat a missing balance record as 0 once year-aligned balances finish loading
+  const effectiveAvailableBalance = isApplyBalancesReady && selectedLeaveType
+    ? (selectedBalance !== null ? selectedBalance : (isUnpaidSelected ? null : 0))
+    : null;
+  const hasInsufficientBalance = Boolean(
+    isApplyBalancesReady &&
+    selectedLeaveType &&
+    !isUnpaidSelected &&
+    effectiveAvailableBalance !== null &&
+    requestedDays > 0 &&
+    requestedDays > effectiveAvailableBalance
+  );
+
+  useEffect(() => {
+    clearInsufficientWarningTimer();
+
+    if (!isApplyModalOpen || !hasInteractedWithApplyForm || !hasInsufficientBalance) {
+      setIsInsufficientWarningVisible(false);
+      return undefined;
+    }
+
+    setIsInsufficientWarningVisible(true);
+    warningTimerRef.current = setTimeout(() => {
+      setIsInsufficientWarningVisible(false);
+      warningTimerRef.current = null;
+    }, 5000);
+
+    return () => {
+      clearInsufficientWarningTimer();
+    };
+  }, [
+    isApplyModalOpen,
+    hasInteractedWithApplyForm,
+    hasInsufficientBalance,
+    applyFormData.leave_type_id,
+    applyFormData.from_date,
+    applyFormData.to_date,
+    clearInsufficientWarningTimer,
+  ]);
+
+  const handleDismissInsufficientWarning = () => {
+    clearInsufficientWarningTimer();
+    setIsInsufficientWarningVisible(false);
+  };
+
+  const handleCloseApplyModal = () => {
+    clearInsufficientWarningTimer();
+    setModalError('');
+    setHasInteractedWithApplyForm(false);
+    setIsInsufficientWarningVisible(false);
+    setIsLeaveTypeDropdownOpen(false);
+    setApplyBalances([]);
+    setApplyBalancesLoading(false);
+    setApplyBalancesError(false);
+    setLoadedApplyBalanceYear(null);
+    setIsApplyModalOpen(false);
   };
 
   const handleOpenApplyModal = () => {
+    clearInsufficientWarningTimer();
+    setModalError('');
+    setHasInteractedWithApplyForm(false);
+    setIsInsufficientWarningVisible(false);
+    setIsLeaveTypeDropdownOpen(false);
+    setApplyBalances([]);
+    setApplyBalancesLoading(false);
+    setApplyBalancesError(false);
+    setLoadedApplyBalanceYear(null);
     setApplyFormData({
       leave_type_id: leaveTypes[0]?.id || '',
       from_date: new Date().toISOString().substring(0, 10),
@@ -151,15 +310,30 @@ const Leave = () => {
   const handleSaveLeaveRequest = async (e) => {
     e.preventDefault();
     setError('');
+    setModalError('');
     setSuccessMessage('');
+
+    if (!applyFormData.from_date || !applyFormData.to_date) {
+      setModalError('Both From Date and To Date are required.');
+      return;
+    }
+    if (new Date(applyFormData.to_date) < new Date(applyFormData.from_date)) {
+      setModalError('Invalid leave date range: To Date cannot be earlier than From Date.');
+      return;
+    }
+    if (hasInsufficientBalance) {
+      setHasInteractedWithApplyForm(true);
+      return;
+    }
+
     try {
       await leaveService.createLeaveRequest(applyFormData);
       setSuccessMessage('Leave request submitted successfully.');
-      setIsApplyModalOpen(false);
+      handleCloseApplyModal();
       fetchRequests();
       fetchBalances();
     } catch (err) {
-      setError(err.response?.data?.message || err.response?.data?.errors?.from_date?.[0] || 'Failed to submit leave request.');
+      setModalError(err.response?.data?.message || err.response?.data?.errors?.from_date?.[0] || 'Failed to submit leave request.');
     }
   };
 
@@ -576,7 +750,7 @@ const Leave = () => {
           <div className="modal-card">
             <div className="modal-header">
               <h3>Apply for Leave</h3>
-              <button className="btn-secondary" style={{ padding: '0.25rem 0.5rem' }} onClick={() => setIsApplyModalOpen(false)}>✕</button>
+              <button type="button" className="btn-secondary" style={{ padding: '0.25rem 0.5rem' }} onClick={handleCloseApplyModal}>✕</button>
             </div>
             <form onSubmit={handleSaveLeaveRequest}>
               <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
@@ -606,11 +780,8 @@ const Leave = () => {
                       }}
                     >
                       <span>
-                        {applyFormData.leave_type_id 
-                          ? (() => {
-                              const sel = leaveTypes.find(t => t.id === Number(applyFormData.leave_type_id));
-                              return sel ? `${sel.name} ${sel.is_unpaid ? '(Unpaid)' : ''}` : 'Select Leave Type';
-                            })()
+                        {selectedLeaveType
+                          ? `${selectedLeaveType.name} ${isUnpaidSelected ? '(Unpaid)' : ''}`
                           : 'Select Leave Type'
                         }
                       </span>
@@ -624,29 +795,34 @@ const Leave = () => {
                         marginTop: '4px', boxShadow: '0 8px 20px -2px rgba(18, 52, 90, 0.14)',
                         maxHeight: '200px', overflowY: 'auto'
                       }}>
-                        {leaveTypes.filter(t => t.is_active).map(t => (
-                          <div
-                            key={t.id}
-                            style={{
-                              padding: '0.75rem 1rem', cursor: 'pointer',
-                              backgroundColor: Number(applyFormData.leave_type_id) === t.id ? '#E6F6F5' : 'transparent',
-                              color: Number(applyFormData.leave_type_id) === t.id ? '#12345A' : 'inherit',
-                              fontWeight: Number(applyFormData.leave_type_id) === t.id ? 600 : 400
-                            }}
-                            onMouseEnter={(e) => {
-                              if (Number(applyFormData.leave_type_id) !== t.id) e.currentTarget.style.backgroundColor = '#F4F8FA';
-                            }}
-                            onMouseLeave={(e) => {
-                              if (Number(applyFormData.leave_type_id) !== t.id) e.currentTarget.style.backgroundColor = 'transparent';
-                            }}
-                            onClick={() => {
-                              setApplyFormData({ ...applyFormData, leave_type_id: t.id });
-                              setIsLeaveTypeDropdownOpen(false);
-                            }}
-                          >
-                            {t.name} {t.is_unpaid ? '(Unpaid)' : ''}
-                          </div>
-                        ))}
+                        {leaveTypes.filter(t => t.is_active === true || Number(t.is_active) === 1).map(t => {
+                          const isSelected = selectedTypeId !== null && selectedTypeId === toNumericId(t.id);
+                          const isUnpaidOption = t.is_unpaid === true || Number(t.is_unpaid) === 1;
+                          return (
+                            <div
+                              key={t.id}
+                              style={{
+                                padding: '0.75rem 1rem', cursor: 'pointer',
+                                backgroundColor: isSelected ? '#E6F6F5' : 'transparent',
+                                color: isSelected ? '#12345A' : 'inherit',
+                                fontWeight: isSelected ? 600 : 400
+                              }}
+                              onMouseEnter={(e) => {
+                                if (!isSelected) e.currentTarget.style.backgroundColor = '#F4F8FA';
+                              }}
+                              onMouseLeave={(e) => {
+                                if (!isSelected) e.currentTarget.style.backgroundColor = 'transparent';
+                              }}
+                              onClick={() => {
+                                setApplyFormData({ ...applyFormData, leave_type_id: t.id });
+                                setHasInteractedWithApplyForm(true);
+                                setIsLeaveTypeDropdownOpen(false);
+                              }}
+                            >
+                              {t.name} {isUnpaidOption ? '(Unpaid)' : ''}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -659,9 +835,9 @@ const Leave = () => {
                     onChange={() => {}} 
                     style={{ position: 'absolute', opacity: 0, height: 0, width: 0, pointerEvents: 'none' }} 
                   />
-                  {getSelectedTypeBalance() !== null && (
+                  {!isUnpaidSelected && effectiveAvailableBalance !== null && (
                     <span style={{ fontSize: '0.75rem', color: 'var(--primary-color)', fontWeight: 500, marginTop: '0.2rem' }}>
-                      Available Balance: {getSelectedTypeBalance()} days
+                      Available Balance ({applyFromYear}): {effectiveAvailableBalance} days
                     </span>
                   )}
                 </div>
@@ -675,7 +851,10 @@ const Leave = () => {
                       type="date"
                       required
                       value={applyFormData.from_date}
-                      onChange={(e) => setApplyFormData({ ...applyFormData, from_date: e.target.value })}
+                      onChange={(e) => {
+                        setApplyFormData({ ...applyFormData, from_date: e.target.value });
+                        setHasInteractedWithApplyForm(true);
+                      }}
                       className="form-control"
                     />
                   </div>
@@ -686,8 +865,12 @@ const Leave = () => {
                     <input
                       type="date"
                       required
+                      min={applyFormData.from_date || undefined}
                       value={applyFormData.to_date}
-                      onChange={(e) => setApplyFormData({ ...applyFormData, to_date: e.target.value })}
+                      onChange={(e) => {
+                        setApplyFormData({ ...applyFormData, to_date: e.target.value });
+                        setHasInteractedWithApplyForm(true);
+                      }}
                       className="form-control"
                     />
                   </div>
@@ -696,9 +879,70 @@ const Leave = () => {
                 <div style={{ backgroundColor: 'var(--bg-surface-hover)', padding: '0.75rem', borderRadius: 'var(--radius-md)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontSize: '0.85rem', fontWeight: 500 }}>Duration:</span>
                   <span style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--primary-color)' }}>
-                    {calculateDays()} {calculateDays() === 1 ? 'Day' : 'Days'}
+                    {requestedDays} {requestedDays === 1 ? 'Day' : 'Days'}
                   </span>
                 </div>
+
+                {isInsufficientWarningVisible && hasInsufficientBalance && (
+                  <div
+                    role="alert"
+                    style={{
+                      backgroundColor: '#FEF2F2',
+                      border: '1px solid #FCA5A5',
+                      borderRadius: 'var(--radius-md)',
+                      padding: '0.75rem 0.9rem',
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: '0.65rem',
+                    }}
+                  >
+                    <AlertTriangle size={18} color="#DC2626" style={{ flexShrink: 0, marginTop: '0.1rem' }} />
+                    <div style={{ fontSize: '0.825rem', lineHeight: 1.45, color: '#7F1D1D', flex: 1 }}>
+                      <div style={{ fontWeight: 700, color: '#991B1B', marginBottom: '0.15rem' }}>
+                        Insufficient Leave Balance
+                      </div>
+                      <div>
+                        You do not have sufficient leave balance for the selected duration. Please check your available leave balance or select another leave type.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDismissInsufficientWarning}
+                      aria-label="Dismiss warning"
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        padding: '0.1rem',
+                        cursor: 'pointer',
+                        color: '#991B1B',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        flexShrink: 0,
+                        borderRadius: '4px',
+                      }}
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                )}
+
+                {modalError && !(isInsufficientWarningVisible && hasInsufficientBalance) && (
+                  <div
+                    role="alert"
+                    style={{
+                      backgroundColor: '#FEF2F2',
+                      border: '1px solid #FCA5A5',
+                      borderRadius: 'var(--radius-md)',
+                      padding: '0.65rem 0.85rem',
+                      fontSize: '0.825rem',
+                      color: '#991B1B',
+                      fontWeight: 500,
+                    }}
+                  >
+                    {modalError}
+                  </div>
+                )}
 
                 <div className="form-group">
                   <label className="form-label">
@@ -717,10 +961,10 @@ const Leave = () => {
               </div>
 
               <div className="modal-footer">
-                <button type="button" className="btn-secondary" onClick={() => setIsApplyModalOpen(false)}>
+                <button type="button" className="btn-secondary" onClick={handleCloseApplyModal}>
                   Cancel
                 </button>
-                <button type="submit" className="btn-primary">
+                <button type="submit" className="btn-primary" disabled={hasInteractedWithApplyForm && hasInsufficientBalance}>
                   Submit Request
                 </button>
               </div>

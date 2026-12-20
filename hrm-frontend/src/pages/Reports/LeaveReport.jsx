@@ -92,10 +92,10 @@ export default function LeaveReport() {
       setReportData(res.data || []);
       setSummary(res.summary || null);
       setPagination({
-        currentPage: res.meta?.current_page || 1,
-        lastPage: res.meta?.last_page || 1,
-        total: res.meta?.total || 0,
-        perPage: res.meta?.per_page || 15,
+        currentPage: res.meta?.current_page ?? res.current_page ?? 1,
+        lastPage: res.meta?.last_page ?? res.last_page ?? 1,
+        total: res.meta?.total ?? res.total ?? 0,
+        perPage: res.meta?.per_page ?? 15,
       });
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to load leave report.');
@@ -233,7 +233,7 @@ export default function LeaveReport() {
               Total Days Taken
             </div>
             <div style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--primary-color)', marginTop: '0.25rem' }}>
-              {summary.total_days_taken || 0} days
+              {summary.total_days_taken ?? summary.approved_days ?? 0} days
             </div>
           </div>
         </div>

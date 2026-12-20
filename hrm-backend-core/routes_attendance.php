@@ -110,7 +110,7 @@ Router::get('/api/attendance/today', function() {
 
         FROM attendances
 
-        WHERE (attendance_date = :today OR DATE(check_in) = :today OR (check_out IS NULL AND check_in IS NOT NULL))
+        WHERE (attendance_date = :today OR DATE(check_in) = :today OR DATE(check_out) = :today OR (check_out IS NULL AND check_in IS NOT NULL))
 
           AND status = 'Present'
 
@@ -152,7 +152,7 @@ Router::get('/api/attendance/today', function() {
 
         JOIN attendances a ON e.id = a.employee_id
 
-        WHERE (a.attendance_date = :today OR DATE(a.check_in) = :today OR (a.check_out IS NULL AND a.check_in IS NOT NULL))
+        WHERE (a.attendance_date = :today OR DATE(a.check_in) = :today OR DATE(a.check_out) = :today OR (a.check_out IS NULL AND a.check_in IS NOT NULL))
 
           AND a.status = 'Present'
 

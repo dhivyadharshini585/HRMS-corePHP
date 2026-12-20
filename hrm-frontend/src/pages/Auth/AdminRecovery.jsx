@@ -55,7 +55,7 @@ export default function AdminRecovery() {
           Admin Password Recovery
         </h2>
         <p style={{ fontSize: '13px', lineHeight: '20px', fontWeight: 400, color: '#64748B', marginTop: '0.5rem' }}>
-          Enter your BSmartHR login email address below to receive password recovery instructions.
+          Enter your PEARLO login email address below to receive password recovery instructions.
         </p>
       </div>
 
@@ -77,7 +77,7 @@ export default function AdminRecovery() {
       ) : (
         <form className="auth-form" onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
           <AuthInput
-            label="BSmartHR Login Email"
+            label="PEARLO Login Email"
             id="email"
             type="email"
             placeholder="admin@company.com"

@@ -85,8 +85,11 @@ export const router = createBrowserRouter([
       {
         element: <AppLayout />,
         children: [
-          // DASHBOARD: all six roles
-          { path: ROUTES.DASHBOARD, element: <Dashboard /> },
+          // DASHBOARD: Super Admin & HR Admin only
+          {
+            element: <ProtectedRoute roles={['Super Admin', 'HR Admin']} />,
+            children: [{ path: ROUTES.DASHBOARD, element: <Dashboard /> }]
+          },
 
           // SELF PROFILE: all six roles
           { path: ROUTES.EMPLOYEE_ME, element: <EmployeeView /> },
