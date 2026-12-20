@@ -105,7 +105,7 @@ const HRAssistantChat = () => {
           alignItems: 'center'
         }}>
           <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <span>🤖</span> BSmartHR AI Assistant
+            <span>🤖</span> PEARLO AI Assistant
           </h3>
           <button
             onClick={() => setIsOpen(false)}

@@ -8,7 +8,17 @@ require_once __DIR__ . '/core/Auth.php';
 // ==========================================
 
 Router::get('/api/audit-logs', function() {
-    Auth::authenticate();
+    $caller = Auth::user();
+    $roles = $caller['roles'] ?? [];
+    if (
+        !in_array('Super Admin', $roles, true) &&
+        !in_array('HR Admin', $roles, true) &&
+        !in_array('Finance/Payroll Admin', $roles, true)
+    ) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Audit logs access denied.']);
+        return;
+    }
     $db = Database::getConnection();
     
     $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;

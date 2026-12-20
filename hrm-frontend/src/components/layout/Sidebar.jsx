@@ -51,8 +51,8 @@ export default function Sidebar({ collapsed, setCollapsed, mobileOpen, setMobile
         <div className="sidebar-logo">
           <div className="sidebar-brand-box">
             <img
-              src="/assets/bsmarthr-logo.jpg"
-              alt="BSmartHR by BENIEVA"
+              src="/assets/company-logo.jpg"
+              alt="PEARLO - Your People, All in one Place"
               className="sidebar-brand-img"
             />
           </div>

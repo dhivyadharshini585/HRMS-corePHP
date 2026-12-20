@@ -164,10 +164,32 @@ Router::get('/api/reports/leave', function() {
     $data = [];
     $totalRequests = count($records);
     $approvedDays = 0;
+    $approvedRequests = 0;
+    $managerApprovedRequests = 0;
     $pendingRequests = 0;
     $rejectedRequests = 0;
-    
+
+    $page = max(1, (int)($_GET['page'] ?? 1));
+    $perPage = min(100, max(1, (int)($_GET['per_page'] ?? 15)));
+    $lastPage = max(1, (int)ceil($totalRequests / $perPage));
+    $page = min($page, $lastPage);
+    $offset = ($page - 1) * $perPage;
+    $pagedRecords = array_slice($records, $offset, $perPage);
+
     foreach ($records as $row) {
+        if ($row['status'] === 'Approved') {
+            $approvedRequests++;
+            $approvedDays += (float)$row['number_of_days'];
+        } elseif ($row['status'] === 'Manager Approved') {
+            $managerApprovedRequests++;
+        } elseif ($row['status'] === 'Pending') {
+            $pendingRequests++;
+        } elseif ($row['status'] === 'Rejected') {
+            $rejectedRequests++;
+        }
+    }
+
+    foreach ($pagedRecords as $row) {
         $data[] = [
             'id' => $row['id'],
             'employee' => [
@@ -185,28 +207,29 @@ Router::get('/api/reports/leave', function() {
             'hr_remarks' => $row['hr_remarks'],
             'reason' => $row['reason']
         ];
-        
-        if ($row['status'] === 'Approved') {
-            $approvedDays += $row['number_of_days'];
-        } elseif ($row['status'] === 'Pending') {
-            $pendingRequests++;
-        } elseif ($row['status'] === 'Rejected') {
-            $rejectedRequests++;
-        }
     }
-    
+
     $summary = [
         'total_requests' => $totalRequests,
+        'approved_requests' => $approvedRequests,
+        'manager_approved_requests' => $managerApprovedRequests,
         'approved_days' => $approvedDays,
+        'total_days_taken' => $approvedDays,
         'pending_requests' => $pendingRequests,
         'rejected_requests' => $rejectedRequests
     ];
-    
+
     echo json_encode([
         'data' => $data,
         'summary' => $summary,
-        'current_page' => 1,
-        'last_page' => 1,
+        'meta' => [
+            'current_page' => $page,
+            'last_page' => $lastPage,
+            'total' => $totalRequests,
+            'per_page' => $perPage,
+        ],
+        'current_page' => $page,
+        'last_page' => $lastPage,
         'total' => $totalRequests
     ]);
 });

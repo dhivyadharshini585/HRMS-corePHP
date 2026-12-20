@@ -68,7 +68,7 @@ export default function BulkEmployeeImportModal({ isOpen, onClose, onImportSucce
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'BSmartHR_Bulk_Employee_Import_Template.xlsx';
+      a.download = 'PEARLO_Bulk_Employee_Import_Template.xlsx';
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -200,7 +200,7 @@ export default function BulkEmployeeImportModal({ isOpen, onClose, onImportSucce
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `BSmartHR_Bulk_Import_Errors_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `PEARLO_Bulk_Import_Errors_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -303,7 +303,7 @@ export default function BulkEmployeeImportModal({ isOpen, onClose, onImportSucce
               >
                 <div>
                   <h3 style={{ margin: '0 0 0.25rem 0', fontSize: '1rem', color: '#12345A' }}>
-                    1. Download BSmartHR Employee Import Template
+                    1. Download PEARLO Employee Import Template
                   </h3>
                   <p style={{ margin: 0, fontSize: '0.85rem', color: '#64748B' }}>
                     Includes all 26 Employee Master columns, manual form fields, live HRMS dropdowns, and an Instructions sheet.

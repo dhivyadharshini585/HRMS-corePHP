@@ -1,6 +1,7 @@
 import { Navigate, Outlet } from 'react-router-dom';
 import { useAuthContext } from '../../context/AuthContext';
 import { ROUTES } from '../../constants/routes';
+import { getDefaultRouteForRoles } from '../../config/roleConfig';
 
 export default function ProtectedRoute({ roles = [] }) {
   const { user, loading, hasAnyRole } = useAuthContext();
@@ -18,8 +19,8 @@ export default function ProtectedRoute({ roles = [] }) {
   }
 
   if (roles.length > 0 && !hasAnyRole(roles)) {
-    // Optionally redirect to a dedicated 403 Forbidden page, or Dashboard
-    return <Navigate to={ROUTES.DASHBOARD} replace />;
+    const fallbackRoute = getDefaultRouteForRoles(user?.roles);
+    return <Navigate to={fallbackRoute} replace />;
   }
 
   return <Outlet />;

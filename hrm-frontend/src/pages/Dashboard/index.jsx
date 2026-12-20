@@ -4,19 +4,16 @@ import { ROUTES } from '../../constants/routes';
 import { Link } from 'react-router-dom';
 import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, LineChart, Line } from 'recharts';
 import { Users, UserPlus, CheckCircle, Calendar, Briefcase, ChevronRight, Activity, CalendarDays, PieChart as PieChartIcon, LayoutDashboard, Clock } from 'lucide-react';
-import employeeService from '../../services/employeeService';
-import attendanceService from '../../services/attendanceService';
-import leaveService from '../../services/leaveService';
-import jobOpeningService from '../../services/jobOpeningService';
-import auditLogService from '../../services/auditLogService';
+import api from '../../services/api';
 import './Dashboard.css';
 
 const COLORS = ['#12345A', '#0FA6A6', '#2B5B84', '#52C4C4', '#64748B', '#1E4D7B'];
 const ATTENDANCE_COLORS = { Present: '#0FA6A6', 'On Leave': '#F59E0B', Absent: '#EF4444', Remote: '#12345A' };
 
 export default function Dashboard() {
-  const { user, getPrimaryRole } = useAuthContext();
+  const { user, getPrimaryRole, hasAnyRole } = useAuthContext();
   const primaryRole = getPrimaryRole();
+  const canAccessDashboard = hasAnyRole(['Super Admin', 'HR Admin']);
 
   const [isLoading, setIsLoading] = useState(true);
   const [dashboardData, setDashboardData] = useState({
@@ -36,28 +33,25 @@ export default function Dashboard() {
 
   useEffect(() => {
     let isMounted = true;
-    
+    if (!canAccessDashboard) {
+      setIsLoading(false);
+      return () => { isMounted = false; };
+    }
+
     const fetchDashboardData = async () => {
       try {
         setIsLoading(true);
-        // Execute all independent API calls concurrently
-        const [empRes, attRes, leaveRes, jobRes, logRes, deptRes] = await Promise.allSettled([
-          employeeService.getEmployees(),
-          attendanceService.getTodayState(),
-          leaveService.getLeaveRequests(),
-          jobOpeningService.getJobOpenings(),
-          auditLogService.getLogs({ limit: 5 }),
-          employeeService.getDepartments()
-        ]);
+        const res = await api.get('/dashboard/summary');
+        const data = res.data || {};
 
         if (isMounted) {
           setDashboardData({
-            employees: empRes.status === 'fulfilled' ? empRes.value.data || empRes.value : [],
-            attendance: attRes.status === 'fulfilled' ? attRes.value : null,
-            leaves: leaveRes.status === 'fulfilled' ? leaveRes.value.data || leaveRes.value : [],
-            jobOpenings: jobRes.status === 'fulfilled' ? jobRes.value.data || jobRes.value : [],
-            auditLogs: logRes.status === 'fulfilled' ? logRes.value.data || logRes.value : [],
-            departments: deptRes.status === 'fulfilled' ? deptRes.value.data || deptRes.value : []
+            employees: Array.isArray(data.employees) ? data.employees : [],
+            attendance: data.attendance || null,
+            leaves: Array.isArray(data.leaves) ? data.leaves : [],
+            jobOpenings: Array.isArray(data.job_openings) ? data.job_openings : [],
+            auditLogs: Array.isArray(data.audit_logs) ? data.audit_logs : [],
+            departments: Array.isArray(data.departments) ? data.departments : []
           });
         }
       } catch (error) {
@@ -69,7 +63,7 @@ export default function Dashboard() {
 
     fetchDashboardData();
     return () => { isMounted = false; };
-  }, []);
+  }, [canAccessDashboard]);
 
   // Compute metrics from real data
   const totalEmployees = Array.isArray(dashboardData.employees) ? dashboardData.employees.length : 0;

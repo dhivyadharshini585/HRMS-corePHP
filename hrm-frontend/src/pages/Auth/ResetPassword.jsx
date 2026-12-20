@@ -105,7 +105,7 @@ export default function ResetPassword() {
           Reset Your Password
         </h2>
         <p style={{ fontSize: '13px', lineHeight: '20px', fontWeight: 400, color: '#64748B', marginTop: '0.5rem' }}>
-          Choose a strong new password for your BSmartHR account.
+          Choose a strong new password for your PEARLO account.
         </p>
       </div>
 

@@ -125,7 +125,7 @@ export default function PayrollReports() {
       
       // Title and Summary Info
       doc.setFontSize(16);
-      doc.text('BSmartHR Payroll Report', 14, 20);
+      doc.text('PEARLO Payroll Report', 14, 20);
       
       doc.setFontSize(11);
       doc.text(`Report Type: ${reportTypes.find(t => t.value === activeTab)?.label}`, 14, 30);
@@ -230,7 +230,7 @@ export default function PayrollReports() {
         });
       }
 
-      doc.save(`BSmartHR-Payroll-Report-${activeTab}-${monthName}-${year}.pdf`);
+      doc.save(`PEARLO-Payroll-Report-${activeTab}-${monthName}-${year}.pdf`);
     } catch (err) {
       console.error("PDF Export failed:", err);
       setPdfError("An error occurred while generating the PDF. Please check the console for details.");
