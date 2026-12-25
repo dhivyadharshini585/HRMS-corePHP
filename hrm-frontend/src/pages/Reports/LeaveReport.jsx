@@ -85,8 +85,8 @@ export default function LeaveReport() {
       if (filters.to_date) params.to_date = filters.to_date;
       if (filters.status) params.status = filters.status;
       if (filters.leave_type_id) params.leave_type_id = filters.leave_type_id;
-      if (filters.department_id) params.department_id = filters.department_id;
-      if (filters.employee_id) params.employee_id = filters.employee_id;
+      if (canFilterEmployeeOrDept && filters.department_id) params.department_id = filters.department_id;
+      if (canFilterEmployeeOrDept && filters.employee_id) params.employee_id = filters.employee_id;
 
       const res = await reportService.getLeaveReport(params);
       setReportData(res.data || []);
@@ -117,8 +117,8 @@ export default function LeaveReport() {
       if (filters.to_date) params.to_date = filters.to_date;
       if (filters.status) params.status = filters.status;
       if (filters.leave_type_id) params.leave_type_id = filters.leave_type_id;
-      if (filters.department_id) params.department_id = filters.department_id;
-      if (filters.employee_id) params.employee_id = filters.employee_id;
+      if (canFilterEmployeeOrDept && filters.department_id) params.department_id = filters.department_id;
+      if (canFilterEmployeeOrDept && filters.employee_id) params.employee_id = filters.employee_id;
 
       const blob = await reportService.exportLeaveReport(params);
       const url = window.URL.createObjectURL(new Blob([blob], { type: 'text/csv' }));

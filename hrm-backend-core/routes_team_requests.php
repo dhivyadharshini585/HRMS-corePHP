@@ -33,6 +33,207 @@ if (!function_exists('getLoggedInEmployeeId')) {
     }
 }
 
+if (!function_exists('resolveTeamRequestHierarchyHrAdminUserId')) {
+    /**
+     * Walks employees.manager_id upward from $employeeId to find the first HR Admin's user_id.
+     */
+    function resolveTeamRequestHierarchyHrAdminUserId(PDO $db, int $employeeId, int $maxDepth = 20): ?int {
+        if ($employeeId <= 0) {
+            return null;
+        }
+        $empStmt = $db->prepare("SELECT id, manager_id, user_id, deleted_at FROM employees WHERE id = :id LIMIT 1");
+        $roleStmt = $db->prepare("
+            SELECT r.name
+            FROM roles r
+            JOIN model_has_roles mhr ON mhr.role_id = r.id
+            WHERE mhr.model_id = :uid AND mhr.model_type = 'App\\\\Models\\\\User'
+        ");
+
+        $visited = [$employeeId => true];
+        $empStmt->execute([':id' => $employeeId]);
+        $curr = $empStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$curr || !empty($curr['deleted_at']) || empty($curr['manager_id'])) {
+            return null;
+        }
+
+        $currMgrId = (int)$curr['manager_id'];
+        for ($depth = 0; $depth < $maxDepth && $currMgrId > 0; $depth++) {
+            if (isset($visited[$currMgrId])) {
+                return null;
+            }
+            $visited[$currMgrId] = true;
+
+            $empStmt->execute([':id' => $currMgrId]);
+            $mgr = $empStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$mgr || !empty($mgr['deleted_at'])) {
+                return null;
+            }
+
+            if (!empty($mgr['user_id'])) {
+                $roleStmt->execute([':uid' => (int)$mgr['user_id']]);
+                $roles = $roleStmt->fetchAll(PDO::FETCH_COLUMN);
+                if (in_array('HR Admin', $roles, true)) {
+                    return (int)$mgr['user_id'];
+                }
+            }
+
+            $currMgrId = !empty($mgr['manager_id']) ? (int)$mgr['manager_id'] : 0;
+        }
+        return null;
+    }
+}
+
+if (!function_exists('resolveTeamRequestHierarchyHrExecutiveUserIds')) {
+    /**
+     * Walks employees.manager_id upward from $employeeId and collects user_ids of any
+     * HR Executive nodes in the reporting chain before reaching the first HR Admin or Super Admin.
+     *
+     * @return int[]
+     */
+    function resolveTeamRequestHierarchyHrExecutiveUserIds(PDO $db, int $employeeId, int $maxDepth = 20): array {
+        if ($employeeId <= 0) {
+            return [];
+        }
+        $empStmt = $db->prepare("SELECT id, manager_id, user_id, deleted_at FROM employees WHERE id = :id LIMIT 1");
+        $roleStmt = $db->prepare("
+            SELECT r.name
+            FROM roles r
+            JOIN model_has_roles mhr ON mhr.role_id = r.id
+            WHERE mhr.model_id = :uid AND mhr.model_type = 'App\\\\Models\\\\User'
+        ");
+
+        $visited = [$employeeId => true];
+        $empStmt->execute([':id' => $employeeId]);
+        $curr = $empStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$curr || !empty($curr['deleted_at']) || empty($curr['manager_id'])) {
+            return [];
+        }
+
+        $hrExecUserIds = [];
+        $currMgrId = (int)$curr['manager_id'];
+        for ($depth = 0; $depth < $maxDepth && $currMgrId > 0; $depth++) {
+            if (isset($visited[$currMgrId])) {
+                break;
+            }
+            $visited[$currMgrId] = true;
+
+            $empStmt->execute([':id' => $currMgrId]);
+            $mgr = $empStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$mgr || !empty($mgr['deleted_at'])) {
+                break;
+            }
+
+            if (!empty($mgr['user_id'])) {
+                $uid = (int)$mgr['user_id'];
+                $roleStmt->execute([':uid' => $uid]);
+                $roles = $roleStmt->fetchAll(PDO::FETCH_COLUMN);
+                if (in_array('HR Admin', $roles, true) || in_array('Super Admin', $roles, true)) {
+                    break;
+                }
+                if (in_array('HR Executive', $roles, true)) {
+                    $hrExecUserIds[] = $uid;
+                }
+            }
+
+            $currMgrId = !empty($mgr['manager_id']) ? (int)$mgr['manager_id'] : 0;
+        }
+        return array_values(array_unique($hrExecUserIds));
+    }
+}
+
+if (!function_exists('notifyTeamRequestHierarchyStakeholders')) {
+    /**
+     * Notifies Super Admin, ONLY the first HR Admin in the submitting manager's upward
+     * reporting hierarchy, and (when requested) ONLY HR Executives in that reporting chain.
+     */
+    function notifyTeamRequestHierarchyStakeholders(
+        PDO $db,
+        int $managerEmpId,
+        int $actorUserId,
+        string $type,
+        string $title,
+        string $message,
+        int $requestId,
+        string $reqCode,
+        bool $includeHrExecutive = false
+    ): void {
+        if (function_exists('notifyUsersByRoles')) {
+            notifyUsersByRoles(
+                $db,
+                ['Super Admin'],
+                $type,
+                $title,
+                $message,
+                '/team-requests',
+                [$actorUserId],
+                ['team_request_id' => $requestId, 'request_code' => $reqCode]
+            );
+        }
+
+        $notifiedUserIds = [$actorUserId => true];
+
+        $hrAdminUserId = resolveTeamRequestHierarchyHrAdminUserId($db, $managerEmpId);
+        if ($hrAdminUserId && !isset($notifiedUserIds[$hrAdminUserId]) && function_exists('createUserNotification')) {
+            $notifiedUserIds[$hrAdminUserId] = true;
+            createUserNotification(
+                $db,
+                $hrAdminUserId,
+                $type,
+                $title,
+                $message,
+                '/team-requests',
+                ['team_request_id' => $requestId, 'request_code' => $reqCode]
+            );
+        }
+
+        if ($includeHrExecutive && function_exists('createUserNotification')) {
+            $hrExecUserIds = resolveTeamRequestHierarchyHrExecutiveUserIds($db, $managerEmpId);
+            foreach ($hrExecUserIds as $hreUid) {
+                if ($hreUid > 0 && !isset($notifiedUserIds[$hreUid])) {
+                    $notifiedUserIds[$hreUid] = true;
+                    createUserNotification(
+                        $db,
+                        $hreUid,
+                        $type,
+                        $title,
+                        $message,
+                        '/team-requests',
+                        ['team_request_id' => $requestId, 'request_code' => $reqCode]
+                    );
+                }
+            }
+        }
+    }
+}
+
+if (!function_exists('authorizeTeamRequestHrAdminAction')) {
+    /**
+     * Enforces HR Admin hierarchy isolation on a team_member_requests record.
+     * Super Admin retains organization-wide access.
+     *
+     * @return array{ok:bool, status?:int, message?:string}
+     */
+    function authorizeTeamRequestHrAdminAction(PDO $db, array $user, int $targetManagerEmpId, bool $allowSelf = false): array {
+        $userRoles = array_map('strtolower', $user['roles'] ?? []);
+        if (in_array('super admin', $userRoles, true) || in_array('admin', $userRoles, true)) {
+            return ['ok' => true];
+        }
+        if (!in_array('hr admin', $userRoles, true)) {
+            return ['ok' => true];
+        }
+
+        if (function_exists('authorizeHrAdminTargetEmployee')) {
+            return authorizeHrAdminTargetEmployee($db, $user, $targetManagerEmpId, $allowSelf);
+        }
+
+        return [
+            'ok' => false,
+            'status' => 403,
+            'message' => 'Forbidden: Request is outside your reporting hierarchy.',
+        ];
+    }
+}
+
 // Decimal-safe helper to validate and normalize DECIMAL(12,2) strings without float conversion
 if (!function_exists('validateAndNormalizeDecimal12_2')) {
     function validateAndNormalizeDecimal12_2($value, &$errorMessage) {
@@ -360,6 +561,20 @@ Router::post('/api/team-requests', function() {
 
     $newRecord = fetchTeamRequestById($insertedId, $db);
 
+    $mgrName = trim((string)($newRecord['manager_name'] ?? 'A manager'));
+    $reqCode = (string)($newRecord['request_code'] ?? ('#' . $insertedId));
+    notifyTeamRequestHierarchyStakeholders(
+        $db,
+        (int)$managerEmpId,
+        (int)$user['user_id'],
+        'team_request_submitted',
+        'New Team Member Request',
+        "A new team member request ({$reqCode}) has been submitted by {$mgrName}.",
+        (int)$insertedId,
+        $reqCode,
+        true
+    );
+
     http_response_code(201);
     echo json_encode([
         'message' => 'Team member request submitted successfully',
@@ -416,7 +631,7 @@ Router::put('/api/team-requests/{id}/request-info', function($id) {
     $db = Database::getConnection();
     $id = (int)$id;
 
-    $existing = $db->prepare("SELECT id, status, clarification_notes FROM team_member_requests WHERE id = :id");
+    $existing = $db->prepare("SELECT id, manager_employee_id, status, clarification_notes FROM team_member_requests WHERE id = :id");
     $existing->execute([':id' => $id]);
     $rec = $existing->fetch(PDO::FETCH_ASSOC);
 
@@ -424,6 +639,29 @@ Router::put('/api/team-requests/{id}/request-info', function($id) {
         http_response_code(404);
         echo json_encode(['message' => 'Team member request not found']);
         exit;
+    }
+
+    $isSuperAdmin = !empty(array_intersect(['admin', 'super admin'], $userRoles));
+    $isHrAdmin = !$isSuperAdmin && in_array('hr admin', $userRoles, true);
+    if ($isSuperAdmin) {
+        // Super Admin retains unrestricted behavior
+    } elseif ($isHrAdmin) {
+        $hrCheck = authorizeTeamRequestHrAdminAction($db, $user, (int)$rec['manager_employee_id'], false);
+        if (!$hrCheck['ok']) {
+            http_response_code(403);
+            echo json_encode(['message' => $hrCheck['message']]);
+            exit;
+        }
+    } else {
+        // HR Executive must pass hierarchy authorization for target manager_employee_id (allowSelf = false)
+        $hreCheck = function_exists('authorizeHrExecutiveTargetEmployee')
+            ? authorizeHrExecutiveTargetEmployee($db, $user, (int)$rec['manager_employee_id'], false)
+            : ['ok' => false, 'status' => 403, 'message' => 'Unauthorized: Employee is outside your reporting hierarchy.'];
+        if (!$hreCheck['ok']) {
+            http_response_code(403);
+            echo json_encode(['message' => $hreCheck['message']]);
+            exit;
+        }
     }
 
     if ($rec['status'] !== 'Pending') {
@@ -460,6 +698,21 @@ Router::put('/api/team-requests/{id}/request-info', function($id) {
     }
 
     $updated = fetchTeamRequestById($id, $db);
+    if (function_exists('createUserNotification') && function_exists('getNotificationEmployeeUserInfo') && !empty($updated['manager_employee_id'])) {
+        $mgrInfo = getNotificationEmployeeUserInfo($db, (int)$updated['manager_employee_id']);
+        if ($mgrInfo && !empty($mgrInfo['user_id'])) {
+            $reqCode = (string)($updated['request_code'] ?? ('#' . $id));
+            createUserNotification(
+                $db,
+                (int)$mgrInfo['user_id'],
+                'team_request_info_requested',
+                'Clarification Requested on Team Request',
+                "HR requested additional information for team member request {$reqCode}.",
+                '/team-requests',
+                ['team_request_id' => (int)$id, 'request_code' => $reqCode]
+            );
+        }
+    }
     echo json_encode([
         'message' => 'Clarification requested successfully',
         'data'    => $updated
@@ -509,13 +762,20 @@ Router::put('/api/team-requests/{id}/approve', function($id) {
     $db = Database::getConnection();
     $id = (int)$id;
 
-    $existing = $db->prepare("SELECT id, status FROM team_member_requests WHERE id = :id");
+    $existing = $db->prepare("SELECT id, manager_employee_id, status FROM team_member_requests WHERE id = :id");
     $existing->execute([':id' => $id]);
     $rec = $existing->fetch(PDO::FETCH_ASSOC);
 
     if (!$rec) {
         http_response_code(404);
         echo json_encode(['message' => 'Team member request not found']);
+        exit;
+    }
+
+    $hrCheck = authorizeTeamRequestHrAdminAction($db, $user, (int)$rec['manager_employee_id'], false);
+    if (!$hrCheck['ok']) {
+        http_response_code(403);
+        echo json_encode(['message' => $hrCheck['message']]);
         exit;
     }
 
@@ -547,6 +807,21 @@ Router::put('/api/team-requests/{id}/approve', function($id) {
     }
 
     $updated = fetchTeamRequestById($id, $db);
+    if (function_exists('createUserNotification') && function_exists('getNotificationEmployeeUserInfo') && !empty($updated['manager_employee_id'])) {
+        $mgrInfo = getNotificationEmployeeUserInfo($db, (int)$updated['manager_employee_id']);
+        if ($mgrInfo && !empty($mgrInfo['user_id'])) {
+            $reqCode = (string)($updated['request_code'] ?? ('#' . $id));
+            createUserNotification(
+                $db,
+                (int)$mgrInfo['user_id'],
+                'team_request_approved',
+                'Team Member Request Approved',
+                "Your team member request {$reqCode} has been approved.",
+                '/team-requests',
+                ['team_request_id' => (int)$id, 'request_code' => $reqCode]
+            );
+        }
+    }
     echo json_encode([
         'message' => 'Team member request approved successfully',
         'data'    => $updated
@@ -602,13 +877,20 @@ Router::put('/api/team-requests/{id}/reject', function($id) {
     $db = Database::getConnection();
     $id = (int)$id;
 
-    $existing = $db->prepare("SELECT id, status FROM team_member_requests WHERE id = :id");
+    $existing = $db->prepare("SELECT id, manager_employee_id, status FROM team_member_requests WHERE id = :id");
     $existing->execute([':id' => $id]);
     $rec = $existing->fetch(PDO::FETCH_ASSOC);
 
     if (!$rec) {
         http_response_code(404);
         echo json_encode(['message' => 'Team member request not found']);
+        exit;
+    }
+
+    $hrCheck = authorizeTeamRequestHrAdminAction($db, $user, (int)$rec['manager_employee_id'], false);
+    if (!$hrCheck['ok']) {
+        http_response_code(403);
+        echo json_encode(['message' => $hrCheck['message']]);
         exit;
     }
 
@@ -640,6 +922,21 @@ Router::put('/api/team-requests/{id}/reject', function($id) {
     }
 
     $updated = fetchTeamRequestById($id, $db);
+    if (function_exists('createUserNotification') && function_exists('getNotificationEmployeeUserInfo') && !empty($updated['manager_employee_id'])) {
+        $mgrInfo = getNotificationEmployeeUserInfo($db, (int)$updated['manager_employee_id']);
+        if ($mgrInfo && !empty($mgrInfo['user_id'])) {
+            $reqCode = (string)($updated['request_code'] ?? ('#' . $id));
+            createUserNotification(
+                $db,
+                (int)$mgrInfo['user_id'],
+                'team_request_rejected',
+                'Team Member Request Rejected',
+                "Your team member request {$reqCode} has been rejected.",
+                '/team-requests',
+                ['team_request_id' => (int)$id, 'request_code' => $reqCode]
+            );
+        }
+    }
     echo json_encode([
         'message' => 'Team member request rejected',
         'data'    => $updated
@@ -733,6 +1030,19 @@ Router::put('/api/team-requests/{id}/resubmit', function($id) {
     }
 
     $updated = fetchTeamRequestById($id, $db);
+    $mgrName = trim((string)($updated['manager_name'] ?? 'A manager'));
+    $reqCode = (string)($updated['request_code'] ?? ('#' . $id));
+    notifyTeamRequestHierarchyStakeholders(
+        $db,
+        (int)$managerEmpId,
+        (int)$user['user_id'],
+        'team_request_resubmitted',
+        'Team Request Clarification Resubmitted',
+        "{$mgrName} resubmitted clarification for team member request {$reqCode}.",
+        (int)$id,
+        $reqCode,
+        true
+    );
     echo json_encode([
         'message' => 'Clarification resubmitted successfully. Request returned to Pending status.',
         'data'    => $updated
@@ -827,6 +1137,19 @@ Router::put('/api/team-requests/{id}/cancel', function($id) {
     }
 
     $updated = fetchTeamRequestById($id, $db);
+    $mgrName = trim((string)($updated['manager_name'] ?? 'A manager'));
+    $reqCode = (string)($updated['request_code'] ?? ('#' . $id));
+    notifyTeamRequestHierarchyStakeholders(
+        $db,
+        (int)$managerEmpId,
+        (int)$user['user_id'],
+        'team_request_cancelled',
+        'Team Member Request Cancelled',
+        "Team member request {$reqCode} was cancelled by {$mgrName}.",
+        (int)$id,
+        $reqCode,
+        false
+    );
     echo json_encode([
         'message' => 'Team member request cancelled successfully',
         'data'    => $updated
@@ -857,15 +1180,62 @@ Router::get('/api/team-requests', function() {
     $where = [];
     $params = [];
 
-    $isHrOrAdmin = false;
+    $isSuperAdmin = false;
+    $isHrAdmin = false;
+    $isHrExec = false;
     foreach ($userRoles as $r) {
-        if (in_array($r, ['admin', 'super admin', 'hr admin'], true)) {
-            $isHrOrAdmin = true;
+        if (in_array($r, ['admin', 'super admin'], true)) {
+            $isSuperAdmin = true;
             break;
         }
+        if ($r === 'hr admin') {
+            $isHrAdmin = true;
+        }
+        if ($r === 'hr executive') {
+            $isHrExec = true;
+        }
     }
+    $isHrExec = !$isSuperAdmin && !$isHrAdmin && $isHrExec;
 
-    if (!$isHrOrAdmin) {
+    if ($isSuperAdmin) {
+        // Super Admin retains organization-wide visibility
+    } elseif ($isHrAdmin) {
+        $hrScope = function_exists('resolveHrAdminHierarchyScope')
+            ? resolveHrAdminHierarchyScope($db, $user)
+            : ['is_hr_admin' => true, 'caller_emp_id' => 0, 'team_ids' => []];
+        $callerEmpId = (int)($hrScope['caller_emp_id'] ?? 0);
+        if ($callerEmpId <= 0) {
+            http_response_code(200);
+            echo json_encode(['data' => [], 'meta' => ['total' => 0, 'page' => $page, 'limit' => $limit, 'total_pages' => 0]]);
+            exit;
+        }
+        $allowedIds = array_values(array_unique(array_merge([$callerEmpId], array_map('intval', $hrScope['team_ids'] ?? []))));
+        $inPlaceholders = [];
+        foreach ($allowedIds as $idx => $aid) {
+            $k = ':tr_emp_' . $idx;
+            $inPlaceholders[] = $k;
+            $params[$k] = $aid;
+        }
+        $where[] = "tmr.manager_employee_id IN (" . implode(',', $inPlaceholders) . ")";
+    } elseif ($isHrExec) {
+        $hrExecScope = function_exists('resolveHrExecutiveHierarchyScope')
+            ? resolveHrExecutiveHierarchyScope($db, $user)
+            : ['is_hr_executive' => true, 'caller_emp_id' => 0, 'team_ids' => []];
+        $callerEmpId = (int)($hrExecScope['caller_emp_id'] ?? 0);
+        if ($callerEmpId <= 0) {
+            http_response_code(200);
+            echo json_encode(['data' => [], 'meta' => ['total' => 0, 'page' => $page, 'limit' => $limit, 'total_pages' => 0]]);
+            exit;
+        }
+        $allowedIds = array_values(array_unique(array_merge([$callerEmpId], array_map('intval', $hrExecScope['team_ids'] ?? []))));
+        $inPlaceholders = [];
+        foreach ($allowedIds as $idx => $aid) {
+            $k = ':tr_hre_emp_' . $idx;
+            $inPlaceholders[] = $k;
+            $params[$k] = $aid;
+        }
+        $where[] = "tmr.manager_employee_id IN (" . implode(',', $inPlaceholders) . ")";
+    } else {
         $managerEmpId = $user['employee_id'] ?? getLoggedInEmployeeId($user['user_id'], $db);
         if (!$managerEmpId) {
             http_response_code(200);
@@ -960,15 +1330,42 @@ Router::get('/api/team-requests/{id}', function($id) {
         exit;
     }
 
-    $isHrOrAdmin = false;
+    $isSuperAdmin = false;
+    $isHrAdmin = false;
+    $isHrExec = false;
     foreach ($userRoles as $r) {
-        if (in_array($r, ['admin', 'super admin', 'hr admin'], true)) {
-            $isHrOrAdmin = true;
+        if (in_array($r, ['admin', 'super admin'], true)) {
+            $isSuperAdmin = true;
             break;
         }
+        if ($r === 'hr admin') {
+            $isHrAdmin = true;
+        }
+        if ($r === 'hr executive') {
+            $isHrExec = true;
+        }
     }
+    $isHrExec = !$isSuperAdmin && !$isHrAdmin && $isHrExec;
 
-    if (!$isHrOrAdmin) {
+    if ($isSuperAdmin) {
+        // Super Admin retains organization-wide visibility
+    } elseif ($isHrAdmin) {
+        $hrCheck = authorizeTeamRequestHrAdminAction($db, $user, (int)$record['manager_employee_id'], true);
+        if (!$hrCheck['ok']) {
+            http_response_code(403);
+            echo json_encode(['message' => $hrCheck['message']]);
+            exit;
+        }
+    } elseif ($isHrExec) {
+        $hreCheck = function_exists('authorizeHrExecutiveTargetEmployee')
+            ? authorizeHrExecutiveTargetEmployee($db, $user, (int)$record['manager_employee_id'], true)
+            : ['ok' => false, 'status' => 403, 'message' => 'Unauthorized: Employee is outside your reporting hierarchy.'];
+        if (!$hreCheck['ok']) {
+            http_response_code(403);
+            echo json_encode(['message' => $hreCheck['message']]);
+            exit;
+        }
+    } else {
         $managerEmpId = $user['employee_id'] ?? getLoggedInEmployeeId($user['user_id'], $db);
         if ((int)$record['manager_employee_id'] !== (int)$managerEmpId) {
             http_response_code(403);

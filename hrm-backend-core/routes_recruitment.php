@@ -1,13 +1,272 @@
 <?php
 // routes_recruitment.php
 
+if (!function_exists('callerHasRecruitmentPermission')) {
+    function callerHasRecruitmentPermission(PDO $db, array $caller, $requiredPermissions): bool {
+        $required = is_array($requiredPermissions) ? $requiredPermissions : [$requiredPermissions];
+        $roles = $caller['roles'] ?? [];
+        if (!empty($caller['role']) && !in_array($caller['role'], $roles, true)) {
+            $roles[] = $caller['role'];
+        }
+        if (in_array('Super Admin', $roles, true)) {
+            return true;
+        }
+
+        $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
+        if ($userId <= 0 || empty($roles)) {
+            return false;
+        }
+
+        static $hasSeededRecruitmentPerms = null;
+        if ($hasSeededRecruitmentPerms === null) {
+            try {
+                $cntStmt = $db->query("SELECT COUNT(*) FROM role_has_permissions rhp JOIN permissions p ON rhp.permission_id = p.id WHERE p.name LIKE 'recruitment.%'");
+                $hasSeededRecruitmentPerms = ((int)$cntStmt->fetchColumn()) > 0;
+            } catch (\Throwable $e) {
+                $hasSeededRecruitmentPerms = false;
+            }
+        }
+
+        if ($hasSeededRecruitmentPerms) {
+            $inRoles = implode(',', array_fill(0, count($roles), '?'));
+            $inPerms = implode(',', array_fill(0, count($required), '?'));
+            $stmt = $db->prepare("
+                SELECT 1
+                FROM role_has_permissions rhp
+                JOIN roles r ON rhp.role_id = r.id
+                JOIN permissions p ON rhp.permission_id = p.id
+                WHERE r.name IN ($inRoles) AND p.name IN ($inPerms)
+                LIMIT 1
+            ");
+            $stmt->execute(array_merge(array_values($roles), array_values($required)));
+            if ($stmt->fetchColumn()) {
+                return true;
+            }
+
+            $uInPerms = implode(',', array_fill(0, count($required), '?'));
+            $uStmt = $db->prepare("
+                SELECT 1
+                FROM model_has_permissions mhp
+                JOIN permissions p ON mhp.permission_id = p.id
+                WHERE mhp.model_id = ? AND mhp.model_type = 'App\\\\Models\\\\User' AND p.name IN ($uInPerms)
+                LIMIT 1
+            ");
+            $uStmt->execute(array_merge([$userId], array_values($required)));
+            return (bool)$uStmt->fetchColumn();
+        }
+
+        // Authoritative fallback matrix when role_has_permissions is unseeded (e.g. hrms_backend_test)
+        $matrix = [
+            'HR Admin' => [
+                'recruitment.candidates.create', 'recruitment.candidates.delete', 'recruitment.candidates.update', 'recruitment.candidates.view',
+                'recruitment.interview_feedback.create', 'recruitment.interview_feedback.delete', 'recruitment.interview_feedback.update', 'recruitment.interview_feedback.view',
+                'recruitment.interviews.create', 'recruitment.interviews.delete', 'recruitment.interviews.update', 'recruitment.interviews.view',
+                'recruitment.jobs.create', 'recruitment.jobs.delete', 'recruitment.jobs.update', 'recruitment.jobs.view',
+                'recruitment.manage',
+                'recruitment.offer_letters.create', 'recruitment.offer_letters.delete', 'recruitment.offer_letters.download',
+                'recruitment.offer_letters.respond', 'recruitment.offer_letters.send', 'recruitment.offer_letters.update', 'recruitment.offer_letters.view',
+                'recruitment.onboarding.complete', 'recruitment.onboarding.create', 'recruitment.onboarding.delete',
+                'recruitment.onboarding.update', 'recruitment.onboarding.verify', 'recruitment.onboarding.view',
+                'recruitment.reports.view', 'recruitment.view',
+            ],
+            'HR Executive' => [
+                'recruitment.candidates.create', 'recruitment.candidates.update', 'recruitment.candidates.view',
+                'recruitment.interview_feedback.create', 'recruitment.interview_feedback.update', 'recruitment.interview_feedback.view',
+                'recruitment.interviews.create', 'recruitment.interviews.update', 'recruitment.interviews.view',
+                'recruitment.jobs.create', 'recruitment.jobs.update', 'recruitment.jobs.view',
+                'recruitment.manage',
+                'recruitment.offer_letters.create', 'recruitment.offer_letters.download', 'recruitment.offer_letters.respond',
+                'recruitment.offer_letters.send', 'recruitment.offer_letters.update', 'recruitment.offer_letters.view',
+                'recruitment.onboarding.create', 'recruitment.onboarding.update', 'recruitment.onboarding.verify', 'recruitment.onboarding.view',
+                'recruitment.reports.view', 'recruitment.view',
+            ],
+            'Manager' => [
+                'recruitment.interviews.view',
+                'recruitment.interview_feedback.view',
+                'recruitment.interview_feedback.create',
+                'recruitment.interview_feedback.update',
+            ],
+        ];
+        foreach ($roles as $role) {
+            $granted = $matrix[$role] ?? [];
+            foreach ($required as $perm) {
+                if (in_array($perm, $granted, true)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
+if (!function_exists('requireRecruitmentPermission')) {
+    function requireRecruitmentPermission(PDO $db, $requiredPermissions, string $message = 'Unauthorized: Insufficient recruitment permissions.'): ?array {
+        $caller = Auth::user();
+        if (!callerHasRecruitmentPermission($db, $caller, $requiredPermissions)) {
+            http_response_code(403);
+            echo json_encode(['message' => $message]);
+            return null;
+        }
+        return $caller;
+    }
+}
+
+if (!function_exists('resolveInterviewHierarchyScope')) {
+    function resolveInterviewHierarchyScope(PDO $db, array $caller): ?array {
+        $scope = (function_exists('resolveHrAdminHierarchyScope') ? resolveHrAdminHierarchyScope($db, $caller) : null)
+            ?? (function_exists('resolveHrExecutiveHierarchyScope') ? resolveHrExecutiveHierarchyScope($db, $caller) : null)
+            ?? (function_exists('resolveManagerHierarchyScope') ? resolveManagerHierarchyScope($db, $caller) : null);
+
+        if ($scope === null) {
+            return null;
+        }
+        if (($scope['caller_emp_id'] ?? 0) <= 0) {
+            return [];
+        }
+        return array_values(array_unique(array_merge([(int)$scope['caller_emp_id']], array_map('intval', $scope['team_ids'] ?? []))));
+    }
+}
+
+if (!function_exists('authorizeInterviewTargetEmployee')) {
+    function authorizeInterviewTargetEmployee(PDO $db, array $caller, int $targetEmpId): array {
+        if (function_exists('authorizeHrAdminTargetEmployee')) {
+            $check = authorizeHrAdminTargetEmployee($db, $caller, $targetEmpId, true);
+            if (!$check['ok']) {
+                return $check;
+            }
+        }
+        if (function_exists('authorizeHrExecutiveTargetEmployee')) {
+            $check = authorizeHrExecutiveTargetEmployee($db, $caller, $targetEmpId, true);
+            if (!$check['ok']) {
+                return $check;
+            }
+        }
+        return ['ok' => true];
+    }
+}
+
+if (!function_exists('getAllowedDocumentMimeMap')) {
+    function getAllowedDocumentMimeMap(): array {
+        return [
+            'pdf'  => ['application/pdf', 'application/x-pdf'],
+            'doc'  => ['application/msword', 'application/vnd.ms-word', 'application/x-msword', 'application/vnd.ms-office', 'application/cdfv2', 'application/x-ole-storage'],
+            'docx' => ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
+            'jpg'  => ['image/jpeg', 'image/pjpeg'],
+            'jpeg' => ['image/jpeg', 'image/pjpeg'],
+            'png'  => ['image/png'],
+        ];
+    }
+}
+
+if (!function_exists('validateAndStoreUploadedDocument')) {
+    /**
+     * Validates an uploaded file (UPLOAD_ERR_OK, size, extension, finfo MIME) and moves it safely.
+     *
+     * @return array{ok:bool, status?:int, message?:string, filename?:string, full_path?:string, mime?:string, size?:int, original_name?:string}
+     */
+    function validateAndStoreUploadedDocument(array $file, array $allowedExts, int $maxBytes, string $targetDir, string $filenamePrefix): array {
+        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            return ['ok' => false, 'status' => 400, 'message' => 'File upload error code: ' . (int)($file['error'] ?? -1)];
+        }
+        $tmpPath = (string)($file['tmp_name'] ?? '');
+        if ($tmpPath === '' || !file_exists($tmpPath)) {
+            return ['ok' => false, 'status' => 400, 'message' => 'Uploaded temporary file is missing.'];
+        }
+        $size = (int)($file['size'] ?? filesize($tmpPath));
+        if ($size <= 0 || $size > $maxBytes) {
+            $maxMb = (int)round($maxBytes / (1024 * 1024));
+            return ['ok' => false, 'status' => 400, 'message' => "File size must be between 1 byte and {$maxMb} MB."];
+        }
+
+        $origName = basename((string)($file['name'] ?? 'document'));
+        $ext = strtolower((string)pathinfo($origName, PATHINFO_EXTENSION));
+        if ($ext === '' || !in_array($ext, $allowedExts, true)) {
+            return ['ok' => false, 'status' => 400, 'message' => 'Invalid file format. Allowed: ' . implode(', ', $allowedExts)];
+        }
+
+        $mimeMap = getAllowedDocumentMimeMap();
+        $allowedMimes = $mimeMap[$ext] ?? [];
+        $detectedMime = '';
+        if (function_exists('finfo_open')) {
+            $finfo = @finfo_open(FILEINFO_MIME_TYPE);
+            if ($finfo !== false) {
+                $detectedMime = strtolower((string)@finfo_file($finfo, $tmpPath));
+                @finfo_close($finfo);
+            }
+        }
+        if ($detectedMime === '' || !in_array($detectedMime, $allowedMimes, true)) {
+            return ['ok' => false, 'status' => 400, 'message' => 'File content MIME type does not match its extension.'];
+        }
+        $header = @file_get_contents($tmpPath, false, null, 0, 8);
+        if ($ext === 'pdf' && ($header === false || strpos($header, '%PDF-') !== 0)) {
+            return ['ok' => false, 'status' => 400, 'message' => 'Invalid PDF file signature.'];
+        }
+        if ($ext === 'png' && ($header === false || substr($header, 0, 8) !== "\x89PNG\r\n\x1a\n")) {
+            return ['ok' => false, 'status' => 400, 'message' => 'Invalid PNG file signature.'];
+        }
+        if (($ext === 'jpg' || $ext === 'jpeg') && ($header === false || substr($header, 0, 3) !== "\xFF\xD8\xFF")) {
+            return ['ok' => false, 'status' => 400, 'message' => 'Invalid JPEG file signature.'];
+        }
+        if ($ext === 'docx' && ($header === false || substr($header, 0, 2) !== 'PK')) {
+            return ['ok' => false, 'status' => 400, 'message' => 'Invalid DOCX archive signature.'];
+        }
+
+        if (!is_dir($targetDir) && !@mkdir($targetDir, 0750, true) && !is_dir($targetDir)) {
+            return ['ok' => false, 'status' => 500, 'message' => 'Failed to initialize upload directory.'];
+        }
+
+        $safePrefix = preg_replace('/[^a-zA-Z0-9_-]/', '', $filenamePrefix) ?: 'doc';
+        $filename = $safePrefix . '_' . bin2hex(random_bytes(8)) . '.' . $ext;
+        $destPath = rtrim($targetDir, '/\\') . DIRECTORY_SEPARATOR . $filename;
+
+        $moved = is_uploaded_file($tmpPath) ? @move_uploaded_file($tmpPath, $destPath) : @rename($tmpPath, $destPath);
+        if (!$moved) {
+            return ['ok' => false, 'status' => 500, 'message' => 'Failed to save uploaded file.'];
+        }
+
+        return [
+            'ok'            => true,
+            'filename'      => $filename,
+            'full_path'     => $destPath,
+            'mime'          => $detectedMime,
+            'size'          => $size,
+            'original_name' => preg_replace('/[^\w.\- ()]/', '_', $origName) ?: $filename,
+        ];
+    }
+}
+
+if (!function_exists('resolveSafePathWithinBase')) {
+    function resolveSafePathWithinBase(string $baseDir, string $fullCandidatePath): ?string {
+        $realBase = realpath($baseDir);
+        $realFile = realpath($fullCandidatePath);
+        if ($realBase === false || $realFile === false || !is_file($realFile)) {
+            return null;
+        }
+        $normBase = rtrim($realBase, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        if (strpos($realFile, $normBase) !== 0) {
+            return null;
+        }
+        return $realFile;
+    }
+}
+
+if (!function_exists('sanitizeDownloadFilename')) {
+    function sanitizeDownloadFilename(string $name, string $fallback = 'document'): string {
+        $base = basename(str_replace(["\r", "\n", "\0", '"', '\\', '/'], '', $name));
+        $base = trim($base);
+        return $base !== '' ? $base : $fallback;
+    }
+}
+
 // ==========================================
 // JOB OPENINGS
 // ==========================================
 
 Router::get('/api/job-openings', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.jobs.view', 'Unauthorized: You do not have permission to view job openings.')) {
+        return;
+    }
     
     $status = $_GET['status'] ?? null;
     $departmentId = $_GET['department_id'] ?? null;
@@ -48,8 +307,10 @@ Router::get('/api/job-openings', function() {
 });
 
 Router::get('/api/job-openings/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.jobs.view', 'Unauthorized: You do not have permission to view job opening details.')) {
+        return;
+    }
     
     $stmt = $db->prepare("
         SELECT j.*, d.name as department_name, des.title as designation_name
@@ -74,9 +335,13 @@ Router::get('/api/job-openings/{id}', function($id) {
 });
 
 Router::post('/api/job-openings', function() {
-    $userId = Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.jobs.create', 'Unauthorized: You do not have permission to create job openings.');
+    if (!$caller) {
+        return;
+    }
+    $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
+    global $input;
     
     // Required fields: title, department_id, employment_type, location, description
     if (empty($input['title']) || empty($input['department_id']) || empty($input['employment_type']) || empty($input['location']) || empty($input['description'])) {
@@ -102,6 +367,13 @@ Router::post('/api/job-openings', function() {
         )
     ");
     
+    $jobStatus = $input['status'] ?? 'Draft';
+    if (!in_array($jobStatus, ['Draft', 'Open', 'Closed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Invalid job opening status.']);
+        return;
+    }
+
     $stmt->execute([
         'job_code' => $jobCode,
         'title' => $input['title'],
@@ -118,7 +390,7 @@ Router::post('/api/job-openings', function() {
         'salary_min' => $input['salary_min'] ?? null,
         'salary_max' => $input['salary_max'] ?? null,
         'application_deadline' => !empty($input['application_deadline']) ? $input['application_deadline'] : null,
-        'status' => $input['status'] ?? 'Draft',
+        'status' => $jobStatus,
         'created_by' => $userId
     ]);
     
@@ -127,19 +399,34 @@ Router::post('/api/job-openings', function() {
 });
 
 Router::put('/api/job-openings/{id}', function($id) {
-    Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.jobs.update', 'Unauthorized: You do not have permission to update job openings.')) {
+        return;
+    }
+    global $input;
+    $jobId = (int)$id;
+
+    $checkStmt = $db->prepare("SELECT id FROM job_openings WHERE id = :id AND deleted_at IS NULL");
+    $checkStmt->execute(['id' => $jobId]);
+    if (!$checkStmt->fetchColumn()) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Job opening not found']);
+        return;
+    }
+    if (array_key_exists('status', $input) && !in_array($input['status'], ['Draft', 'Open', 'Closed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Invalid job opening status.']);
+        return;
+    }
     
     $updates = [];
-    $params = ['id' => $id];
+    $params = ['id' => $jobId];
     
     $fields = ['title', 'department_id', 'designation_id', 'employment_type', 'location', 'openings_count', 'description', 'requirements', 'responsibilities', 'experience_min', 'experience_max', 'salary_min', 'salary_max', 'application_deadline', 'status'];
     
     foreach ($fields as $field) {
         if (array_key_exists($field, $input)) {
             $updates[] = "$field = :$field";
-            // Handle empty dates string correctly by setting to null
             $params[$field] = ($field === 'application_deadline' && empty($input[$field])) ? null : $input[$field];
         }
     }
@@ -152,7 +439,7 @@ Router::put('/api/job-openings/{id}', function($id) {
     
     $updates[] = "updated_at = NOW()";
     
-    $sql = "UPDATE job_openings SET " . implode(', ', $updates) . " WHERE id = :id";
+    $sql = "UPDATE job_openings SET " . implode(', ', $updates) . " WHERE id = :id AND deleted_at IS NULL";
     $stmt = $db->prepare($sql);
     $stmt->execute($params);
     
@@ -160,12 +447,20 @@ Router::put('/api/job-openings/{id}', function($id) {
 });
 
 Router::delete('/api/job-openings/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.jobs.delete', 'Unauthorized: You do not have permission to delete job openings.')) {
+        return;
+    }
+    $jobId = (int)$id;
     
     // Soft delete
-    $stmt = $db->prepare("UPDATE job_openings SET deleted_at = NOW() WHERE id = :id");
-    $stmt->execute(['id' => $id]);
+    $stmt = $db->prepare("UPDATE job_openings SET deleted_at = NOW() WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $jobId]);
+    if ($stmt->rowCount() === 0) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Job opening not found']);
+        return;
+    }
     
     echo json_encode(['message' => 'Job opening deleted successfully']);
 });
@@ -175,8 +470,10 @@ Router::delete('/api/job-openings/{id}', function($id) {
 // ==========================================
 
 Router::get('/api/candidates', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.candidates.view', 'Unauthorized: You do not have permission to view candidates.')) {
+        return;
+    }
     
     $status = $_GET['status'] ?? null;
     $jobOpeningId = $_GET['job_opening_id'] ?? null;
@@ -224,8 +521,10 @@ Router::get('/api/candidates', function() {
 });
 
 Router::get('/api/candidates/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.candidates.view', 'Unauthorized: You do not have permission to view candidate details.')) {
+        return;
+    }
     
     $stmt = $db->prepare("
         SELECT c.*, j.title as job_title, j.job_code
@@ -255,9 +554,13 @@ Router::get('/api/candidates/{id}', function($id) {
 });
 
 Router::post('/api/candidates', function() {
-    $userId = Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.candidates.create', 'Unauthorized: You do not have permission to create candidates.');
+    if (!$caller) {
+        return;
+    }
+    $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
+    global $input;
     
     if (empty($input['first_name']) || empty($input['last_name']) || empty($input['email']) || empty($input['job_opening_id'])) {
         http_response_code(400);
@@ -310,12 +613,28 @@ Router::post('/api/candidates', function() {
 });
 
 Router::put('/api/candidates/{id}', function($id) {
-    Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.candidates.update', 'Unauthorized: You do not have permission to update candidates.')) {
+        return;
+    }
+    global $input;
+    $candId = (int)$id;
+
+    $checkStmt = $db->prepare("SELECT id FROM candidates WHERE id = :id AND deleted_at IS NULL");
+    $checkStmt->execute(['id' => $candId]);
+    if (!$checkStmt->fetchColumn()) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Candidate not found']);
+        return;
+    }
+    if (array_key_exists('status', $input) && !in_array($input['status'], ['New', 'Screening', 'Shortlisted', 'Rejected', 'Hired'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Invalid candidate status.']);
+        return;
+    }
     
     $updates = [];
-    $params = ['id' => $id];
+    $params = ['id' => $candId];
     
     $fields = ['first_name', 'last_name', 'email', 'phone', 'alternate_phone', 'date_of_birth', 'gender', 'current_location', 'address', 'highest_qualification', 'total_experience_years', 'current_company', 'current_designation', 'expected_salary', 'notice_period_days', 'source', 'job_opening_id', 'status', 'notes'];
     
@@ -333,7 +652,7 @@ Router::put('/api/candidates/{id}', function($id) {
     }
     
     $updates[] = "updated_at = NOW()";
-    $sql = "UPDATE candidates SET " . implode(', ', $updates) . " WHERE id = :id";
+    $sql = "UPDATE candidates SET " . implode(', ', $updates) . " WHERE id = :id AND deleted_at IS NULL";
     $stmt = $db->prepare($sql);
     $stmt->execute($params);
     
@@ -341,70 +660,98 @@ Router::put('/api/candidates/{id}', function($id) {
 });
 
 Router::delete('/api/candidates/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.candidates.delete', 'Unauthorized: You do not have permission to delete candidates.')) {
+        return;
+    }
+    $candId = (int)$id;
     
-    $stmt = $db->prepare("UPDATE candidates SET deleted_at = NOW() WHERE id = :id");
-    $stmt->execute(['id' => $id]);
+    $stmt = $db->prepare("UPDATE candidates SET deleted_at = NOW() WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $candId]);
+    if ($stmt->rowCount() === 0) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Candidate not found']);
+        return;
+    }
     
     echo json_encode(['message' => 'Candidate deleted successfully']);
 });
 
 // RESUME ACTIONS
 Router::post('/api/candidates/{id}/resume', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, ['recruitment.candidates.update', 'recruitment.candidates.create'], 'Unauthorized: You do not have permission to upload candidate resumes.')) {
+        return;
+    }
+    $candId = (int)$id;
+    if ($candId <= 0) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Invalid candidate ID']);
+        return;
+    }
 
-    if (!isset($_FILES['resume']) || $_FILES['resume']['error'] !== UPLOAD_ERR_OK) {
+    $existStmt = $db->prepare("SELECT id, resume_path FROM candidates WHERE id = :id AND deleted_at IS NULL");
+    $existStmt->execute(['id' => $candId]);
+    $existingCand = $existStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$existingCand) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Candidate not found']);
+        return;
+    }
+
+    if (!isset($_FILES['resume'])) {
         http_response_code(400);
         echo json_encode(['message' => 'Valid resume file is required']);
         return;
     }
 
-    $file = $_FILES['resume'];
-    $ext = pathinfo($file['name'], PATHINFO_EXTENSION);
-    $allowed = ['pdf', 'doc', 'docx'];
-    if (!in_array(strtolower($ext), $allowed)) {
-        http_response_code(400);
-        echo json_encode(['message' => 'Invalid file format']);
+    $uploadDir = __DIR__ . '/uploads/resumes';
+    $stored = validateAndStoreUploadedDocument($_FILES['resume'], ['pdf', 'doc', 'docx'], 5 * 1024 * 1024, $uploadDir, 'resume_' . $candId);
+    if (!$stored['ok']) {
+        http_response_code($stored['status'] ?? 400);
+        echo json_encode(['message' => $stored['message']]);
         return;
     }
 
-    $uploadDir = __DIR__ . '/uploads/resumes/';
-    if (!is_dir($uploadDir)) {
-        mkdir($uploadDir, 0777, true);
-    }
+    $oldResumePath = $existingCand['resume_path'] ?? null;
 
-    $filename = 'resume_' . $id . '_' . time() . '.' . $ext;
-    $targetPath = $uploadDir . $filename;
+    try {
+        $stmt = $db->prepare("
+            UPDATE candidates SET
+                resume_path = :path,
+                resume_original_name = :name,
+                resume_mime_type = :mime,
+                resume_size = :size,
+                resume_uploaded_at = NOW(),
+                updated_at = NOW()
+            WHERE id = :id AND deleted_at IS NULL
+        ");
 
-    if (!move_uploaded_file($file['tmp_name'], $targetPath)) {
+        $stmt->execute([
+            'path' => 'uploads/resumes/' . $stored['filename'],
+            'name' => $stored['original_name'],
+            'mime' => $stored['mime'],
+            'size' => $stored['size'],
+            'id' => $candId
+        ]);
+    } catch (\Throwable $e) {
+        @unlink($stored['full_path']);
         http_response_code(500);
-        echo json_encode(['message' => 'Failed to save file']);
+        echo json_encode(['message' => 'Failed to save resume metadata.']);
         return;
     }
 
-    $stmt = $db->prepare("
-        UPDATE candidates SET 
-            resume_path = :path,
-            resume_original_name = :name,
-            resume_mime_type = :mime,
-            resume_size = :size,
-            resume_uploaded_at = NOW()
-        WHERE id = :id
-    ");
-
-    $stmt->execute([
-        'path' => 'uploads/resumes/' . $filename,
-        'name' => $file['name'],
-        'mime' => $file['type'],
-        'size' => $file['size'],
-        'id' => $id
-    ]);
+    // Safe cleanup of old file only after DB update succeeds
+    if (!empty($oldResumePath)) {
+        $oldSafe = resolveSafePathWithinBase($uploadDir, __DIR__ . '/' . $oldResumePath);
+        if ($oldSafe && $oldSafe !== $stored['full_path']) {
+            @unlink($oldSafe);
+        }
+    }
 
     // Fetch updated candidate
-    $cStmt = $db->prepare("SELECT * FROM candidates WHERE id = :id");
-    $cStmt->execute(['id' => $id]);
+    $cStmt = $db->prepare("SELECT * FROM candidates WHERE id = :id AND deleted_at IS NULL");
+    $cStmt->execute(['id' => $candId]);
     $candidate = $cStmt->fetch(PDO::FETCH_ASSOC);
 
     $candidate['resume'] = $candidate['resume_path'] ? [
@@ -415,7 +762,6 @@ Router::post('/api/candidates/{id}/resume', function($id) {
         'uploaded_at' => $candidate['resume_uploaded_at']
     ] : null;
 
-    // Provide pseudo-extraction response
     echo json_encode([
         'message' => 'Resume uploaded successfully',
         'data' => $candidate,
@@ -427,11 +773,14 @@ Router::post('/api/candidates/{id}/resume', function($id) {
 });
 
 Router::get('/api/candidates/{id}/resume', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.candidates.view', 'Unauthorized: You do not have permission to download candidate resumes.')) {
+        return;
+    }
+    $candId = (int)$id;
 
-    $stmt = $db->prepare("SELECT resume_path, resume_original_name, resume_mime_type FROM candidates WHERE id = :id");
-    $stmt->execute(['id' => $id]);
+    $stmt = $db->prepare("SELECT resume_path, resume_original_name, resume_mime_type FROM candidates WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $candId]);
     $cand = $stmt->fetch(PDO::FETCH_ASSOC);
 
     if (!$cand || empty($cand['resume_path'])) {
@@ -440,52 +789,79 @@ Router::get('/api/candidates/{id}/resume', function($id) {
         return;
     }
 
-    $filePath = __DIR__ . '/' . $cand['resume_path'];
-    if (!file_exists($filePath)) {
+    $uploadDir = __DIR__ . '/uploads/resumes';
+    $filePath = resolveSafePathWithinBase($uploadDir, __DIR__ . '/' . $cand['resume_path']);
+    if (!$filePath) {
         http_response_code(404);
         echo json_encode(['message' => 'File missing from server']);
         return;
     }
 
+    $downloadName = sanitizeDownloadFilename((string)($cand['resume_original_name'] ?? ''), 'resume.pdf');
+    header('X-Content-Type-Options: nosniff');
     header('Content-Type: ' . ($cand['resume_mime_type'] ?: 'application/octet-stream'));
-    header('Content-Disposition: attachment; filename="' . $cand['resume_original_name'] . '"');
+    header('Content-Disposition: attachment; filename="' . $downloadName . '"');
     header('Content-Length: ' . filesize($filePath));
     readfile($filePath);
 });
 
 Router::delete('/api/candidates/{id}/resume', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, ['recruitment.candidates.update', 'recruitment.candidates.delete'], 'Unauthorized: You do not have permission to delete candidate resumes.')) {
+        return;
+    }
+    $candId = (int)$id;
 
-    $stmt = $db->prepare("UPDATE candidates SET resume_path = NULL, resume_original_name = NULL, resume_mime_type = NULL, resume_size = NULL, resume_uploaded_at = NULL WHERE id = :id");
-    $stmt->execute(['id' => $id]);
+    $existStmt = $db->prepare("SELECT id, resume_path FROM candidates WHERE id = :id AND deleted_at IS NULL");
+    $existStmt->execute(['id' => $candId]);
+    $existing = $existStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$existing) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Candidate not found']);
+        return;
+    }
 
-    $cStmt = $db->prepare("SELECT * FROM candidates WHERE id = :id");
-    $cStmt->execute(['id' => $id]);
+    $stmt = $db->prepare("UPDATE candidates SET resume_path = NULL, resume_original_name = NULL, resume_mime_type = NULL, resume_size = NULL, resume_uploaded_at = NULL, updated_at = NOW() WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $candId]);
+
+    if (!empty($existing['resume_path'])) {
+        $oldSafe = resolveSafePathWithinBase(__DIR__ . '/uploads/resumes', __DIR__ . '/' . $existing['resume_path']);
+        if ($oldSafe) {
+            @unlink($oldSafe);
+        }
+    }
+
+    $cStmt = $db->prepare("SELECT * FROM candidates WHERE id = :id AND deleted_at IS NULL");
+    $cStmt->execute(['id' => $candId]);
     $candidate = $cStmt->fetch(PDO::FETCH_ASSOC);
-    $candidate['resume'] = null; // Since it was just deleted
+    $candidate['resume'] = null;
     
     echo json_encode(['message' => 'Resume deleted successfully', 'data' => $candidate]);
 });
 
 // STATUS UPDATE (PATCH)
 Router::patch('/api/candidates/{id}/status', function($id) {
-    $userId = Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.candidates.update', 'Unauthorized: You do not have permission to update candidate status.');
+    if (!$caller) {
+        return;
+    }
+    $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
+    global $input;
+    $candId = (int)$id;
     
     $toStatus = $input['status'] ?? null;
     $remarks = $input['remarks'] ?? null;
     
-    if (!$toStatus) {
+    if (!$toStatus || !in_array($toStatus, ['New', 'Screening', 'Shortlisted', 'Rejected', 'Hired'], true)) {
         http_response_code(400);
-        echo json_encode(['message' => 'Status is required']);
+        echo json_encode(['message' => 'Valid candidate status is required']);
         return;
     }
     
     // Get current status
-    $stmt = $db->prepare("SELECT status FROM candidates WHERE id = :id");
-    $stmt->execute(['id' => $id]);
+    $stmt = $db->prepare("SELECT status FROM candidates WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $candId]);
     $current = $stmt->fetchColumn();
     
     if (!$current) {
@@ -495,8 +871,8 @@ Router::patch('/api/candidates/{id}/status', function($id) {
     }
     
     // Update status
-    $stmt = $db->prepare("UPDATE candidates SET status = :status, updated_at = NOW() WHERE id = :id");
-    $stmt->execute(['status' => $toStatus, 'id' => $id]);
+    $stmt = $db->prepare("UPDATE candidates SET status = :status, updated_at = NOW() WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['status' => $toStatus, 'id' => $candId]);
     
     // Log history
     $stmt = $db->prepare("
@@ -504,7 +880,7 @@ Router::patch('/api/candidates/{id}/status', function($id) {
         VALUES (:id, :from, :to, :by, :rem, NOW(), NOW(), NOW())
     ");
     $stmt->execute([
-        'id' => $id,
+        'id' => $candId,
         'from' => $current,
         'to' => $toStatus,
         'by' => $userId,
@@ -516,8 +892,18 @@ Router::patch('/api/candidates/{id}/status', function($id) {
 
 // STATUS HISTORY
 Router::get('/api/candidates/{id}/status-history', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.candidates.view', 'Unauthorized: You do not have permission to view candidate status history.')) {
+        return;
+    }
+    $candId = (int)$id;
+    $existStmt = $db->prepare("SELECT id FROM candidates WHERE id = :id AND deleted_at IS NULL");
+    $existStmt->execute(['id' => $candId]);
+    if (!$existStmt->fetchColumn()) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Candidate not found']);
+        return;
+    }
     
     $stmt = $db->prepare("
         SELECT h.*, u.name as changed_by_name
@@ -536,8 +922,22 @@ Router::get('/api/candidates/{id}/status-history', function($id) {
 // ==========================================
 
 Router::get('/api/interviews', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interviews.view', 'Unauthorized: You do not have permission to view interviews.');
+    if (!$caller) {
+        return;
+    }
+
+    $scopeIds = resolveInterviewHierarchyScope($db, $caller);
+    if ($scopeIds !== null && empty($scopeIds)) {
+        echo json_encode([
+            'data' => [],
+            'current_page' => 1,
+            'last_page' => 1,
+            'total' => 0
+        ]);
+        return;
+    }
     
     $status = $_GET['status'] ?? null;
     $candidateId = $_GET['candidate_id'] ?? null;
@@ -561,6 +961,15 @@ Router::get('/api/interviews', function() {
     if ($candidateId) { $query .= " AND i.candidate_id = :can_id"; $params['can_id'] = $candidateId; }
     if ($jobOpeningId) { $query .= " AND i.job_opening_id = :job_id"; $params['job_id'] = $jobOpeningId; }
     if ($interviewerId) { $query .= " AND i.interviewer_employee_id = :int_id"; $params['int_id'] = $interviewerId; }
+    if ($scopeIds !== null) {
+        $scopePlaceholders = [];
+        foreach (array_values($scopeIds) as $idx => $sid) {
+            $key = "scope_int_$idx";
+            $scopePlaceholders[] = ":$key";
+            $params[$key] = (int)$sid;
+        }
+        $query .= " AND i.interviewer_employee_id IN (" . implode(',', $scopePlaceholders) . ")";
+    }
     
     $query .= " ORDER BY i.scheduled_at ASC";
     
@@ -584,8 +993,11 @@ Router::get('/api/interviews', function() {
 });
 
 Router::get('/api/interviews/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interviews.view', 'Unauthorized: You do not have permission to view interview details.');
+    if (!$caller) {
+        return;
+    }
     
     $stmt = $db->prepare("
         SELECT i.*, 
@@ -606,6 +1018,13 @@ Router::get('/api/interviews/{id}', function($id) {
         echo json_encode(['message' => 'Interview not found']);
         return;
     }
+
+    $scopeIds = resolveInterviewHierarchyScope($db, $caller);
+    if ($scopeIds !== null && !in_array((int)($interview['interviewer_employee_id'] ?? 0), $scopeIds, true)) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: You can only view interviews assigned to yourself or your reportees.']);
+        return;
+    }
     
     $interview['candidate'] = $interview['candidate_first_name'] ? ['id' => $interview['candidate_id'], 'first_name' => $interview['candidate_first_name'], 'last_name' => $interview['candidate_last_name']] : null;
     $interview['job_opening'] = $interview['job_title'] ? ['id' => $interview['job_opening_id'], 'title' => $interview['job_title'], 'job_code' => $interview['job_code']] : null;
@@ -615,13 +1034,24 @@ Router::get('/api/interviews/{id}', function($id) {
 });
 
 Router::post('/api/interviews', function() {
-    $userId = Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interviews.create', 'Unauthorized: You do not have permission to schedule interviews.');
+    if (!$caller) {
+        return;
+    }
+    $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
+    global $input;
     
     if (empty($input['candidate_id']) || empty($input['job_opening_id']) || empty($input['interviewer_employee_id']) || empty($input['scheduled_at'])) {
         http_response_code(400);
         echo json_encode(['message' => 'Missing required fields']);
+        return;
+    }
+
+    $authTarget = authorizeInterviewTargetEmployee($db, $caller, (int)$input['interviewer_employee_id']);
+    if (!$authTarget['ok']) {
+        http_response_code($authTarget['status'] ?? 403);
+        echo json_encode(['message' => $authTarget['message'] ?? 'Unauthorized: Interviewer is outside your reporting hierarchy.']);
         return;
     }
     
@@ -657,9 +1087,36 @@ Router::post('/api/interviews', function() {
 });
 
 Router::put('/api/interviews/{id}', function($id) {
-    Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interviews.update', 'Unauthorized: You do not have permission to update interviews.');
+    if (!$caller) {
+        return;
+    }
+    global $input;
+
+    $existingStmt = $db->prepare("SELECT id, interviewer_employee_id FROM interviews WHERE id = :id AND deleted_at IS NULL");
+    $existingStmt->execute(['id' => $id]);
+    $existingInterview = $existingStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$existingInterview) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Interview not found']);
+        return;
+    }
+
+    $authExisting = authorizeInterviewTargetEmployee($db, $caller, (int)($existingInterview['interviewer_employee_id'] ?? 0));
+    if (!$authExisting['ok']) {
+        http_response_code($authExisting['status'] ?? 403);
+        echo json_encode(['message' => $authExisting['message'] ?? 'Unauthorized: Interview is outside your reporting hierarchy.']);
+        return;
+    }
+    if (array_key_exists('interviewer_employee_id', $input)) {
+        $authNew = authorizeInterviewTargetEmployee($db, $caller, (int)$input['interviewer_employee_id']);
+        if (!$authNew['ok']) {
+            http_response_code($authNew['status'] ?? 403);
+            echo json_encode(['message' => $authNew['message'] ?? 'Unauthorized: Interviewer is outside your reporting hierarchy.']);
+            return;
+        }
+    }
     
     $updates = [];
     $params = ['id' => $id];
@@ -688,8 +1145,26 @@ Router::put('/api/interviews/{id}', function($id) {
 });
 
 Router::delete('/api/interviews/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interviews.delete', 'Unauthorized: You do not have permission to delete interviews.');
+    if (!$caller) {
+        return;
+    }
+
+    $existingStmt = $db->prepare("SELECT id, interviewer_employee_id FROM interviews WHERE id = :id AND deleted_at IS NULL");
+    $existingStmt->execute(['id' => $id]);
+    $existingInterview = $existingStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$existingInterview) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Interview not found']);
+        return;
+    }
+    $authExisting = authorizeInterviewTargetEmployee($db, $caller, (int)($existingInterview['interviewer_employee_id'] ?? 0));
+    if (!$authExisting['ok']) {
+        http_response_code($authExisting['status'] ?? 403);
+        echo json_encode(['message' => $authExisting['message'] ?? 'Unauthorized: Interview is outside your reporting hierarchy.']);
+        return;
+    }
     
     $stmt = $db->prepare("UPDATE interviews SET deleted_at = NOW() WHERE id = :id");
     $stmt->execute(['id' => $id]);
@@ -702,8 +1177,26 @@ Router::delete('/api/interviews/{id}', function($id) {
 // ==========================================
 
 Router::get('/api/interviews/{id}/feedback', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interview_feedback.view', 'Unauthorized: You do not have permission to view interview feedback.');
+    if (!$caller) {
+        return;
+    }
+
+    $intStmt = $db->prepare("SELECT id, interviewer_employee_id FROM interviews WHERE id = :id AND deleted_at IS NULL");
+    $intStmt->execute(['id' => $id]);
+    $interviewRow = $intStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$interviewRow) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Interview not found']);
+        return;
+    }
+    $scopeIds = resolveInterviewHierarchyScope($db, $caller);
+    if ($scopeIds !== null && !in_array((int)($interviewRow['interviewer_employee_id'] ?? 0), $scopeIds, true)) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: You can only view feedback for interviews assigned to yourself or your reportees.']);
+        return;
+    }
     
     $stmt = $db->prepare("
         SELECT f.*, e.first_name as interviewer_first_name, e.last_name as interviewer_last_name
@@ -726,27 +1219,54 @@ Router::get('/api/interviews/{id}/feedback', function($id) {
 });
 
 Router::post('/api/interviews/{id}/feedback', function($id) {
-    Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interview_feedback.create', 'Unauthorized: You do not have permission to submit interview feedback.');
+    if (!$caller) {
+        return;
+    }
+    global $input;
     
+    // Check if interview exists
+    $stmt = $db->prepare("SELECT interviewer_employee_id, status FROM interviews WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $id]);
+    $interviewRow = $stmt->fetch(PDO::FETCH_ASSOC);
+    $interviewerId = $interviewRow['interviewer_employee_id'] ?? null;
+    
+    if (!$interviewRow || !$interviewerId) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Interview not found']);
+        return;
+    }
+
+    $mgrScope = function_exists('resolveManagerHierarchyScope') ? resolveManagerHierarchyScope($db, $caller) : null;
+    if ($mgrScope !== null) {
+        $callerEmpId = (int)$mgrScope['caller_emp_id'];
+        if ($callerEmpId <= 0 || (int)$interviewerId !== $callerEmpId) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: You can only submit feedback for interviews assigned to yourself.']);
+            return;
+        }
+        if (($interviewRow['status'] ?? '') !== 'Completed') {
+            http_response_code(400);
+            echo json_encode(['message' => 'Feedback can only be submitted after the interview is completed.']);
+            return;
+        }
+        $interviewerId = $callerEmpId;
+    } else {
+        $authTarget = authorizeInterviewTargetEmployee($db, $caller, (int)$interviewerId);
+        if (!$authTarget['ok']) {
+            http_response_code($authTarget['status'] ?? 403);
+            echo json_encode(['message' => $authTarget['message'] ?? 'Unauthorized: Interview is outside your reporting hierarchy.']);
+            return;
+        }
+    }
+
     // Check if feedback already exists
     $stmt = $db->prepare("SELECT id FROM interview_feedback WHERE interview_id = :id AND deleted_at IS NULL");
     $stmt->execute(['id' => $id]);
     if ($stmt->fetchColumn()) {
         http_response_code(400);
         echo json_encode(['message' => 'Feedback already exists for this interview']);
-        return;
-    }
-    
-    // Get interviewer from interview
-    $stmt = $db->prepare("SELECT interviewer_employee_id FROM interviews WHERE id = :id");
-    $stmt->execute(['id' => $id]);
-    $interviewerId = $stmt->fetchColumn();
-    
-    if (!$interviewerId) {
-        http_response_code(404);
-        echo json_encode(['message' => 'Interview not found']);
         return;
     }
     
@@ -792,9 +1312,37 @@ Router::post('/api/interviews/{id}/feedback', function($id) {
 });
 
 Router::put('/api/interviews/{id}/feedback', function($id) {
-    Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interview_feedback.update', 'Unauthorized: You do not have permission to update interview feedback.');
+    if (!$caller) {
+        return;
+    }
+    global $input;
+
+    $intStmt = $db->prepare("SELECT id, interviewer_employee_id FROM interviews WHERE id = :id AND deleted_at IS NULL");
+    $intStmt->execute(['id' => $id]);
+    $interviewRow = $intStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$interviewRow) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Interview not found']);
+        return;
+    }
+    $mgrScope = function_exists('resolveManagerHierarchyScope') ? resolveManagerHierarchyScope($db, $caller) : null;
+    if ($mgrScope !== null) {
+        $callerEmpId = (int)$mgrScope['caller_emp_id'];
+        if ($callerEmpId <= 0 || (int)($interviewRow['interviewer_employee_id'] ?? 0) !== $callerEmpId) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: You can only edit feedback for interviews assigned to yourself.']);
+            return;
+        }
+    } else {
+        $authTarget = authorizeInterviewTargetEmployee($db, $caller, (int)($interviewRow['interviewer_employee_id'] ?? 0));
+        if (!$authTarget['ok']) {
+            http_response_code($authTarget['status'] ?? 403);
+            echo json_encode(['message' => $authTarget['message'] ?? 'Unauthorized: Interview is outside your reporting hierarchy.']);
+            return;
+        }
+    }
     
     $updates = [];
     $params = ['id' => $id];
@@ -818,16 +1366,44 @@ Router::put('/api/interviews/{id}/feedback', function($id) {
     $sql = "UPDATE interview_feedback SET " . implode(', ', $updates) . " WHERE interview_id = :id AND deleted_at IS NULL";
     $stmt = $db->prepare($sql);
     $stmt->execute($params);
+    if ($stmt->rowCount() === 0) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Feedback not found']);
+        return;
+    }
     
     echo json_encode(['message' => 'Feedback updated successfully']);
 });
 
 Router::delete('/api/interviews/{id}/feedback', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interview_feedback.delete', 'Unauthorized: You do not have permission to delete interview feedback.');
+    if (!$caller) {
+        return;
+    }
+
+    $intStmt = $db->prepare("SELECT id, interviewer_employee_id FROM interviews WHERE id = :id AND deleted_at IS NULL");
+    $intStmt->execute(['id' => $id]);
+    $interviewRow = $intStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$interviewRow) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Interview not found']);
+        return;
+    }
+    $authTarget = authorizeInterviewTargetEmployee($db, $caller, (int)($interviewRow['interviewer_employee_id'] ?? 0));
+    if (!$authTarget['ok']) {
+        http_response_code($authTarget['status'] ?? 403);
+        echo json_encode(['message' => $authTarget['message'] ?? 'Unauthorized: Interview is outside your reporting hierarchy.']);
+        return;
+    }
     
-    $stmt = $db->prepare("UPDATE interview_feedback SET deleted_at = NOW() WHERE interview_id = :id");
+    $stmt = $db->prepare("UPDATE interview_feedback SET deleted_at = NOW() WHERE interview_id = :id AND deleted_at IS NULL");
     $stmt->execute(['id' => $id]);
+    if ($stmt->rowCount() === 0) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Feedback not found']);
+        return;
+    }
     
     echo json_encode(['message' => 'Feedback deleted successfully']);
 });
@@ -837,8 +1413,10 @@ Router::delete('/api/interviews/{id}/feedback', function($id) {
 // ==========================================
 
 Router::get('/api/offer-letters', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.view', 'Unauthorized: You do not have permission to view offer letters.')) {
+        return;
+    }
     
     $status = $_GET['offer_status'] ?? null;
     $candidateId = $_GET['candidate_id'] ?? null;
@@ -880,8 +1458,10 @@ Router::get('/api/offer-letters', function() {
 });
 
 Router::get('/api/offer-letters/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.view', 'Unauthorized: You do not have permission to view offer letter details.')) {
+        return;
+    }
     
     $stmt = $db->prepare("
         SELECT o.*, 
@@ -910,9 +1490,13 @@ Router::get('/api/offer-letters/{id}', function($id) {
 });
 
 Router::post('/api/offer-letters', function() {
-    $userId = Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.offer_letters.create', 'Unauthorized: You do not have permission to create offer letters.');
+    if (!$caller) {
+        return;
+    }
+    $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
+    global $input;
     
     if (empty($input['candidate_id']) || empty($input['job_opening_id']) || empty($input['offer_date']) || empty($input['joining_date']) || empty($input['salary_amount']) || empty($input['designation'])) {
         http_response_code(400);
@@ -963,14 +1547,31 @@ Router::post('/api/offer-letters', function() {
 });
 
 Router::put('/api/offer-letters/{id}', function($id) {
-    Auth::authenticate();
-    global $input;
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.update', 'Unauthorized: You do not have permission to update offer letters.')) {
+        return;
+    }
+    global $input;
+    $offerId = (int)$id;
+
+    $existStmt = $db->prepare("SELECT id, offer_status FROM offer_letters WHERE id = :id AND deleted_at IS NULL");
+    $existStmt->execute(['id' => $offerId]);
+    $existingOffer = $existStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$existingOffer) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Offer letter not found']);
+        return;
+    }
+    if (array_key_exists('offer_status', $input) && $input['offer_status'] !== $existingOffer['offer_status']) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Offer status cannot be overwritten directly; use status transition endpoints.']);
+        return;
+    }
     
     $updates = [];
-    $params = ['id' => $id];
+    $params = ['id' => $offerId];
     
-    $fields = ['candidate_id', 'job_opening_id', 'department_id', 'offer_date', 'joining_date', 'expiry_date', 'designation', 'employment_type', 'work_location', 'salary_amount', 'salary_currency', 'salary_frequency', 'probation_period_months', 'notice_period_days', 'benefits', 'terms_and_conditions', 'offer_status'];
+    $fields = ['candidate_id', 'job_opening_id', 'department_id', 'offer_date', 'joining_date', 'expiry_date', 'designation', 'employment_type', 'work_location', 'salary_amount', 'salary_currency', 'salary_frequency', 'probation_period_months', 'notice_period_days', 'benefits', 'terms_and_conditions'];
     
     foreach ($fields as $field) {
         if (array_key_exists($field, $input)) {
@@ -986,7 +1587,7 @@ Router::put('/api/offer-letters/{id}', function($id) {
     }
     
     $updates[] = "updated_at = NOW()";
-    $sql = "UPDATE offer_letters SET " . implode(', ', $updates) . " WHERE id = :id";
+    $sql = "UPDATE offer_letters SET " . implode(', ', $updates) . " WHERE id = :id AND deleted_at IS NULL";
     $stmt = $db->prepare($sql);
     $stmt->execute($params);
     
@@ -994,22 +1595,42 @@ Router::put('/api/offer-letters/{id}', function($id) {
 });
 
 Router::delete('/api/offer-letters/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.delete', 'Unauthorized: You do not have permission to delete offer letters.')) {
+        return;
+    }
+    $offerId = (int)$id;
     
-    $stmt = $db->prepare("UPDATE offer_letters SET deleted_at = NOW() WHERE id = :id");
-    $stmt->execute(['id' => $id]);
+    $stmt = $db->prepare("UPDATE offer_letters SET deleted_at = NOW() WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $offerId]);
+    if ($stmt->rowCount() === 0) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Offer letter not found']);
+        return;
+    }
     
     echo json_encode(['message' => 'Offer letter deleted successfully']);
 });
 
 // STATUS ACTIONS
-function updateOfferStatus($id, $status, $input, $setSentAt = false, $setRespondedAt = false) {
+function updateOfferStatus($id, $targetStatus, $input, $allowedFromStatuses, $setSentAt = false, $setRespondedAt = false): array {
     $db = Database::getConnection();
+    $offerId = (int)$id;
+
+    $checkStmt = $db->prepare("SELECT id, offer_status, candidate_id FROM offer_letters WHERE id = :id AND deleted_at IS NULL");
+    $checkStmt->execute(['id' => $offerId]);
+    $offer = $checkStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$offer) {
+        return ['ok' => false, 'status' => 404, 'message' => 'Offer letter not found'];
+    }
+    $currentStatus = (string)($offer['offer_status'] ?? '');
+    if (!in_array($currentStatus, $allowedFromStatuses, true)) {
+        return ['ok' => false, 'status' => 400, 'message' => "Invalid offer status transition from '$currentStatus' to '$targetStatus'."];
+    }
+
     $remarks = $input['response_remarks'] ?? null;
-    
     $sql = "UPDATE offer_letters SET offer_status = :status, updated_at = NOW()";
-    $params = ['status' => $status, 'id' => $id];
+    $params = ['status' => $targetStatus, 'id' => $offerId];
     
     if ($setSentAt) {
         $sql .= ", sent_at = NOW()";
@@ -1026,328 +1647,118 @@ function updateOfferStatus($id, $status, $input, $setSentAt = false, $setRespond
     
     $stmt = $db->prepare($sql);
     $stmt->execute($params);
-    return true;
+    return ['ok' => true, 'candidate_id' => (int)($offer['candidate_id'] ?? 0)];
 }
 
 Router::patch('/api/offer-letters/{id}/send', function($id) {
-    Auth::authenticate();
+    $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.send', 'Unauthorized: You do not have permission to send offer letters.')) {
+        return;
+    }
     global $input;
-    updateOfferStatus($id, 'Sent', $input, true, false);
+    $res = updateOfferStatus($id, 'Sent', $input, ['Draft'], true, false);
+    if (!$res['ok']) {
+        http_response_code($res['status']);
+        echo json_encode(['message' => $res['message']]);
+        return;
+    }
     echo json_encode(['message' => 'Offer letter marked as sent']);
 });
 
 Router::patch('/api/offer-letters/{id}/accept', function($id) {
-    Auth::authenticate();
-    global $input;
-    updateOfferStatus($id, 'Accepted', $input, false, true);
-    
-    // Also update candidate status to Hired
     $db = Database::getConnection();
-    $stmt = $db->prepare("SELECT candidate_id FROM offer_letters WHERE id = :id");
-    $stmt->execute(['id' => $id]);
-    $candidateId = $stmt->fetchColumn();
-    
-    if ($candidateId) {
-        $db->prepare("UPDATE candidates SET status = 'Hired' WHERE id = :cid")->execute(['cid' => $candidateId]);
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.respond', 'Unauthorized: You do not have permission to accept offer letters.')) {
+        return;
     }
-    
-    echo json_encode(['message' => 'Offer letter accepted']);
+    global $input;
+    $db->beginTransaction();
+    try {
+        $res = updateOfferStatus($id, 'Accepted', $input, ['Sent'], false, true);
+        if (!$res['ok']) {
+            $db->rollBack();
+            http_response_code($res['status']);
+            echo json_encode(['message' => $res['message']]);
+            return;
+        }
+        $candidateId = $res['candidate_id'] ?? 0;
+        if ($candidateId > 0) {
+            $db->prepare("UPDATE candidates SET status = 'Hired', updated_at = NOW() WHERE id = :cid AND deleted_at IS NULL")
+               ->execute(['cid' => $candidateId]);
+        }
+        $db->commit();
+        echo json_encode(['message' => 'Offer letter accepted']);
+    } catch (\Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        http_response_code(500);
+        echo json_encode(['message' => 'Failed to accept offer letter']);
+    }
 });
 
 Router::post('/api/offer-letters/{id}/reject', function($id) {
-    Auth::authenticate();
+    $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.respond', 'Unauthorized: You do not have permission to reject offer letters.')) {
+        return;
+    }
     global $input;
-    updateOfferStatus($id, 'Rejected', $input, false, true);
+    $res = updateOfferStatus($id, 'Rejected', $input, ['Sent'], false, true);
+    if (!$res['ok']) {
+        http_response_code($res['status']);
+        echo json_encode(['message' => $res['message']]);
+        return;
+    }
     echo json_encode(['message' => 'Offer letter rejected']);
 });
 
 Router::post('/api/offer-letters/{id}/withdraw', function($id) {
-    Auth::authenticate();
+    $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.respond', 'Unauthorized: You do not have permission to withdraw offer letters.')) {
+        return;
+    }
     global $input;
-    updateOfferStatus($id, 'Withdrawn', $input, false, true);
+    $res = updateOfferStatus($id, 'Withdrawn', $input, ['Draft', 'Sent'], false, true);
+    if (!$res['ok']) {
+        http_response_code($res['status']);
+        echo json_encode(['message' => $res['message']]);
+        return;
+    }
     echo json_encode(['message' => 'Offer letter withdrawn']);
 });
 
 Router::post('/api/offer-letters/{id}/expire', function($id) {
-    Auth::authenticate();
+    $db = Database::getConnection();
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.respond', 'Unauthorized: You do not have permission to expire offer letters.')) {
+        return;
+    }
     global $input;
-    updateOfferStatus($id, 'Expired', $input, false, true);
+    $res = updateOfferStatus($id, 'Expired', $input, ['Sent'], false, true);
+    if (!$res['ok']) {
+        http_response_code($res['status']);
+        echo json_encode(['message' => $res['message']]);
+        return;
+    }
     echo json_encode(['message' => 'Offer letter expired']);
 });
 
 Router::get('/api/offer-letters/{id}/download', function($id) {
-    Auth::authenticate();
-    // Simulate a PDF download
-    header('Content-Type: application/pdf');
-    header('Content-Disposition: attachment; filename="offer_letter_' . $id . '.pdf"');
-    echo "%PDF-1.4\n% Dummy PDF for offer letter $id\n";
-});
-
-// ==========================================
-// ONBOARDING
-// ==========================================
-
-Router::get('/api/onboarding', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
-    
-    $status = $_GET['status'] ?? null;
-    
-    $query = "
-        SELECT o.*, 
-               c.first_name as candidate_first_name, c.last_name as candidate_last_name,
-               ol.offer_code, j.title as job_title,
-               e.first_name as employee_first_name, e.last_name as employee_last_name
-        FROM onboardings o
-        LEFT JOIN candidates c ON o.candidate_id = c.id
-        LEFT JOIN offer_letters ol ON o.offer_letter_id = ol.id
-        LEFT JOIN job_openings j ON ol.job_opening_id = j.id
-        LEFT JOIN employees e ON o.employee_id = e.id
-        WHERE o.deleted_at IS NULL
-    ";
-    
-    $params = [];
-    if ($status) { $query .= " AND o.status = :status"; $params['status'] = $status; }
-    
-    $query .= " ORDER BY o.created_at DESC";
-    
-    $stmt = $db->prepare($query);
-    $stmt->execute($params);
-    $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    
-    $data = array_map(function($row) {
-        $row['candidate'] = $row['candidate_first_name'] ? ['id' => $row['candidate_id'], 'first_name' => $row['candidate_first_name'], 'last_name' => $row['candidate_last_name']] : null;
-        $row['offer_letter'] = $row['offer_code'] ? ['id' => $row['offer_letter_id'], 'offer_code' => $row['offer_code'], 'job_opening' => ['title' => $row['job_title']]] : null;
-        $row['employee'] = $row['employee_first_name'] ? ['id' => $row['employee_id'], 'first_name' => $row['employee_first_name'], 'last_name' => $row['employee_last_name']] : null;
-        return $row;
-    }, $records);
-    
-    echo json_encode([
-        'data' => $data,
-        'current_page' => 1,
-        'last_page' => 1,
-        'total' => count($data)
-    ]);
-});
-
-Router::get('/api/onboarding/{id}', function($id) {
-    Auth::authenticate();
-    $db = Database::getConnection();
-    
-    $stmt = $db->prepare("
-        SELECT o.*, 
-               c.first_name as candidate_first_name, c.last_name as candidate_last_name, c.email as candidate_email, c.phone as candidate_phone,
-               ol.offer_code, ol.offer_date, j.title as job_title, j.job_code, d.name as department_name,
-               e.first_name as employee_first_name, e.last_name as employee_last_name
-        FROM onboardings o
-        LEFT JOIN candidates c ON o.candidate_id = c.id
-        LEFT JOIN offer_letters ol ON o.offer_letter_id = ol.id
-        LEFT JOIN job_openings j ON ol.job_opening_id = j.id
-        LEFT JOIN departments d ON ol.department_id = d.id
-        LEFT JOIN employees e ON o.employee_id = e.id
-        WHERE o.id = :id AND o.deleted_at IS NULL
-    ");
-    $stmt->execute(['id' => $id]);
-    $onboarding = $stmt->fetch(PDO::FETCH_ASSOC);
-    
-    if (!$onboarding) {
-        http_response_code(404);
-        echo json_encode(['message' => 'Onboarding record not found']);
+    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.download', 'Unauthorized: You do not have permission to download offer letters.')) {
         return;
     }
-    
-    // Fetch checklist items
-    $stmt = $db->prepare("SELECT * FROM onboarding_checklist_items WHERE onboarding_id = :id");
-    $stmt->execute(['id' => $id]);
-    $onboarding['checklist'] = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    
-    $onboarding['candidate'] = $onboarding['candidate_first_name'] ? ['id' => $onboarding['candidate_id'], 'first_name' => $onboarding['candidate_first_name'], 'last_name' => $onboarding['candidate_last_name'], 'email' => $onboarding['candidate_email'], 'phone' => $onboarding['candidate_phone']] : null;
-    $onboarding['offer_letter'] = $onboarding['offer_code'] ? ['id' => $onboarding['offer_letter_id'], 'offer_code' => $onboarding['offer_code'], 'offer_date' => $onboarding['offer_date'], 'job_opening' => ['title' => $onboarding['job_title'], 'job_code' => $onboarding['job_code']], 'department' => ['name' => $onboarding['department_name']]] : null;
-    $onboarding['employee'] = $onboarding['employee_first_name'] ? ['id' => $onboarding['employee_id'], 'first_name' => $onboarding['employee_first_name'], 'last_name' => $onboarding['employee_last_name']] : null;
-    
-    echo json_encode(['data' => $onboarding]);
-});
-
-Router::post('/api/onboarding', function() {
-    $userId = Auth::authenticate();
-    global $input;
-    $db = Database::getConnection();
-    
-    $offerLetterId = $input['offer_letter_id'] ?? null;
-    if (!$offerLetterId) {
-        http_response_code(400);
-        echo json_encode(['message' => 'Offer letter ID is required']);
-        return;
-    }
-    
-    // Get offer letter details
-    $stmt = $db->prepare("SELECT candidate_id, joining_date FROM offer_letters WHERE id = :id");
-    $stmt->execute(['id' => $offerLetterId]);
+    $offerId = (int)$id;
+    $stmt = $db->prepare("SELECT id, offer_code FROM offer_letters WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $offerId]);
     $offer = $stmt->fetch(PDO::FETCH_ASSOC);
-    
     if (!$offer) {
         http_response_code(404);
         echo json_encode(['message' => 'Offer letter not found']);
         return;
     }
-    
-    // Check if onboarding already exists
-    $stmt = $db->prepare("SELECT id FROM onboardings WHERE offer_letter_id = :id AND deleted_at IS NULL");
-    $stmt->execute(['id' => $offerLetterId]);
-    if ($stmt->fetchColumn()) {
-        http_response_code(400);
-        echo json_encode(['message' => 'Onboarding process already started for this offer']);
-        return;
-    }
-    
-    $stmt = $db->prepare("
-        INSERT INTO onboardings (
-            candidate_id, offer_letter_id, joining_date, status,
-            it_account_status, laptop_allocation_status, started_at, created_by, created_at, updated_at
-        ) VALUES (
-            :can_id, :offer_id, :jd, 'In Progress',
-            'Pending', 'Pending', NOW(), :created_by, NOW(), NOW()
-        )
-    ");
-    $stmt->execute([
-        'can_id' => $offer['candidate_id'],
-        'offer_id' => $offerLetterId,
-        'jd' => $offer['joining_date'],
-        'created_by' => $userId
-    ]);
-    
-    $onboardingId = $db->lastInsertId();
-    
-    // Create default checklist items
-    $items = [
-        'Offer Letter', 'ID Proof', 'Address Proof', 'PAN', 'Bank Details',
-        'Educational Certificates', 'Previous Experience Documents', 'Photograph',
-        'NDA', 'Company Policy Acceptance'
-    ];
-    
-    $stmt = $db->prepare("INSERT INTO onboarding_checklist_items (onboarding_id, item_type, status, created_at, updated_at) VALUES (:oid, :type, 'Pending', NOW(), NOW())");
-    foreach ($items as $item) {
-        $stmt->execute(['oid' => $onboardingId, 'type' => $item]);
-    }
-    
-    echo json_encode(['message' => 'Onboarding started successfully', 'id' => $onboardingId]);
-});
-
-Router::put('/api/onboarding/{id}/cancel', function($id) {
-    Auth::authenticate();
-    $db = Database::getConnection();
-    
-    $db->prepare("UPDATE onboardings SET status = 'Cancelled', updated_at = NOW() WHERE id = :id")->execute(['id' => $id]);
-    echo json_encode(['message' => 'Onboarding cancelled']);
-});
-
-Router::put('/api/onboarding/{id}/complete', function($id) {
-    Auth::authenticate();
-    $db = Database::getConnection();
-    
-    $db->prepare("UPDATE onboardings SET status = 'Completed', completed_at = NOW(), updated_at = NOW() WHERE id = :id")->execute(['id' => $id]);
-    echo json_encode(['message' => 'Onboarding marked as completed']);
-});
-
-Router::post('/api/onboarding/{id}/create-employee', function($id) {
-    Auth::authenticate();
-    $db = Database::getConnection();
-    
-    $stmt = $db->prepare("SELECT * FROM onboardings WHERE id = :id");
-    $stmt->execute(['id' => $id]);
-    $onboarding = $stmt->fetch(PDO::FETCH_ASSOC);
-    
-    if (!$onboarding) {
-        http_response_code(404);
-        echo json_encode(['message' => 'Onboarding not found']);
-        return;
-    }
-    
-    if ($onboarding['employee_id']) {
-        http_response_code(400);
-        echo json_encode(['message' => 'Employee record already exists']);
-        return;
-    }
-    
-    // In a real system we'd copy data from candidate & offer_letter. Let's just create a dummy employee.
-    $stmt = $db->prepare("
-        INSERT INTO employees (
-            employee_code, first_name, last_name, email,
-            gender, status, employment_type, created_at, updated_at
-        ) VALUES (
-            :code, 'Dummy', 'Employee', :email,
-            'Male', 'Active', 'Full-time', NOW(), NOW()
-        )
-    ");
-    $email = 'dummy' . time() . '@hrms.local';
-    $code = 'EMP-' . strtoupper(substr(uniqid(), -4));
-    
-    $stmt->execute(['code' => $code, 'email' => $email]);
-    $empId = $db->lastInsertId();
-    
-    $db->prepare("UPDATE onboardings SET employee_id = :eid, updated_at = NOW() WHERE id = :oid")->execute(['eid' => $empId, 'oid' => $id]);
-    
-    echo json_encode(['message' => 'Employee created successfully']);
-});
-
-Router::put('/api/onboarding/{id}/checklist/{itemId}/verify', function($id, $itemId) {
-    $userId = Auth::authenticate();
-    $db = Database::getConnection();
-    
-    $db->prepare("UPDATE onboarding_checklist_items SET status = 'Verified', verified_by = :uid, verified_at = NOW(), updated_at = NOW() WHERE id = :item_id AND onboarding_id = :oid")
-       ->execute(['uid' => $userId, 'item_id' => $itemId, 'oid' => $id]);
-       
-    echo json_encode(['message' => 'Document verified']);
-});
-
-Router::put('/api/onboarding/{id}/checklist/{itemId}/reject', function($id, $itemId) {
-    Auth::authenticate();
-    global $input;
-    $db = Database::getConnection();
-    
-    $remarks = $input['remarks'] ?? null;
-    $db->prepare("UPDATE onboarding_checklist_items SET status = 'Rejected', remarks = :rem, updated_at = NOW() WHERE id = :item_id AND onboarding_id = :oid")
-       ->execute(['rem' => $remarks, 'item_id' => $itemId, 'oid' => $id]);
-       
-    echo json_encode(['message' => 'Document rejected']);
-});
-
-Router::post('/api/onboarding/{id}/checklist/{itemId}/submit', function($id, $itemId) {
-    Auth::authenticate();
-    // Simulate file upload logic
-    $db = Database::getConnection();
-    
-    $db->prepare("UPDATE onboarding_checklist_items SET status = 'Submitted', updated_at = NOW() WHERE id = :item_id AND onboarding_id = :oid")
-       ->execute(['item_id' => $itemId, 'oid' => $id]);
-       
-    echo json_encode(['message' => 'Document submitted']);
-});
-
-Router::get('/api/onboarding/{id}/checklist/{itemId}/download', function($id, $itemId) {
-    Auth::authenticate();
+    $safeFilename = sanitizeDownloadFilename('offer_letter_' . $offerId . '.pdf', 'offer_letter.pdf');
+    header('X-Content-Type-Options: nosniff');
     header('Content-Type: application/pdf');
-    header('Content-Disposition: attachment; filename="document_' . $itemId . '.pdf"');
-    echo "%PDF-1.4\n% Dummy PDF for checklist document $itemId\n";
+    header('Content-Disposition: attachment; filename="' . $safeFilename . '"');
+    echo "%PDF-1.4\n% Dummy PDF for offer letter $offerId\n";
 });
 
-Router::put('/api/onboarding/{id}/it-account', function($id) {
-    Auth::authenticate();
-    global $input;
-    $db = Database::getConnection();
-    
-    $db->prepare("UPDATE onboardings SET it_account_status = :status, it_account_remarks = :remarks, updated_at = NOW() WHERE id = :id")
-       ->execute(['status' => $input['status'] ?? 'Pending', 'remarks' => $input['remarks'] ?? null, 'id' => $id]);
-       
-    echo json_encode(['message' => 'IT account tracking updated']);
-});
 
-Router::put('/api/onboarding/{id}/laptop-allocation', function($id) {
-    Auth::authenticate();
-    global $input;
-    $db = Database::getConnection();
-    
-    $db->prepare("UPDATE onboardings SET laptop_allocation_status = :status, laptop_allocation_remarks = :remarks, updated_at = NOW() WHERE id = :id")
-       ->execute(['status' => $input['status'] ?? 'Pending', 'remarks' => $input['remarks'] ?? null, 'id' => $id]);
-       
-    echo json_encode(['message' => 'Laptop allocation tracking updated']);
-});
+// Onboarding routes are registered in routes_onboarding.php.

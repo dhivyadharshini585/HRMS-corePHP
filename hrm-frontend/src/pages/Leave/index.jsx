@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import leaveService from '../../services/leaveService';
-import { getEmployees } from '../../services/employeeService';
 import { useAuthContext } from '../../context/AuthContext';
 import CustomSelect from '../../components/common/CustomSelect';
 import AlertBanner from '../../components/common/AlertBanner';
@@ -19,6 +18,7 @@ const Leave = () => {
   const [successMessage, setSuccessMessage] = useState('');
 
   // Role checks
+  const isSuperAdmin = user?.roles?.includes('Super Admin');
   const isHR = user?.roles?.some(r => ['Super Admin', 'HR Admin', 'HR Executive'].includes(r));
   const isManager = user?.roles?.includes('Manager');
   const canApprove = isHR || isManager;
@@ -37,6 +37,7 @@ const Leave = () => {
   const [applyBalancesLoading, setApplyBalancesLoading] = useState(false);
   const [applyBalancesError, setApplyBalancesError] = useState(false);
   const [loadedApplyBalanceYear, setLoadedApplyBalanceYear] = useState(null);
+  const [applyYearHasAllocations, setApplyYearHasAllocations] = useState(true);
   const dropdownRef = useRef(null);
   const warningTimerRef = useRef(null);
 
@@ -112,7 +113,9 @@ const Leave = () => {
     setLoading(true);
     setError('');
     try {
-      const params = {};
+      const params = {
+        scope: activeTab === 'approvals' ? 'team' : 'mine',
+      };
       if (statusFilter) params.status = statusFilter;
 
       const data = await leaveService.getLeaveRequests(params);
@@ -122,15 +125,16 @@ const Leave = () => {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter]);
+  }, [statusFilter, activeTab]);
 
   const fetchEmployees = useCallback(async () => {
     if (!isHR) return;
     try {
-      const data = await getEmployees({ per_page: 100 });
-      setEmployees(data.data || data || []);
+      const data = await leaveService.getAdjustableEmployees();
+      setEmployees(Array.isArray(data?.data) ? data.data : []);
     } catch (err) {
-      console.error('Failed to fetch employees', err);
+      console.error('Failed to fetch adjustable employees', err);
+      setEmployees([]);
     }
   }, [isHR]);
 
@@ -164,6 +168,10 @@ const Leave = () => {
   };
 
   const applyFromYear = getYearFromDateString(applyFormData.from_date);
+  const applyToYear = getYearFromDateString(applyFormData.to_date);
+  const isCrossYearRequest = Boolean(
+    applyFromYear !== null && applyToYear !== null && applyFromYear !== applyToYear
+  );
 
   useEffect(() => {
     if (!isApplyModalOpen || applyFromYear === null) {
@@ -173,6 +181,7 @@ const Leave = () => {
     let isCancelled = false;
     setApplyBalances([]);
     setLoadedApplyBalanceYear(null);
+    setApplyYearHasAllocations(true);
     setApplyBalancesError(false);
     setApplyBalancesLoading(true);
 
@@ -180,7 +189,12 @@ const Leave = () => {
       .getLeaveBalances({ year: applyFromYear })
       .then((data) => {
         if (isCancelled) return;
-        setApplyBalances(Array.isArray(data?.data) ? data.data : []);
+        const rows = Array.isArray(data?.data) ? data.data : [];
+        const hasAllocations = typeof data?.has_allocations === 'boolean'
+          ? data.has_allocations
+          : rows.length > 0;
+        setApplyBalances(rows);
+        setApplyYearHasAllocations(hasAllocations);
         setLoadedApplyBalanceYear(applyFromYear);
       })
       .catch((err) => {
@@ -230,12 +244,21 @@ const Leave = () => {
   const isUnpaidSelected = Boolean(
     selectedLeaveType && (selectedLeaveType.is_unpaid === true || Number(selectedLeaveType.is_unpaid) === 1)
   );
-  // Treat a missing balance record as 0 once year-aligned balances finish loading
-  const effectiveAvailableBalance = isApplyBalancesReady && selectedLeaveType
+  const isYearUnconfigured = Boolean(
+    isApplyBalancesReady &&
+    !isCrossYearRequest &&
+    selectedLeaveType &&
+    !isUnpaidSelected &&
+    !applyYearHasAllocations
+  );
+  // Treat a missing balance record as 0 once year-aligned balances finish loading (when the year is configured)
+  const effectiveAvailableBalance = isApplyBalancesReady && selectedLeaveType && !isYearUnconfigured
     ? (selectedBalance !== null ? selectedBalance : (isUnpaidSelected ? null : 0))
     : null;
   const hasInsufficientBalance = Boolean(
     isApplyBalancesReady &&
+    !isCrossYearRequest &&
+    !isYearUnconfigured &&
     selectedLeaveType &&
     !isUnpaidSelected &&
     effectiveAvailableBalance !== null &&
@@ -285,6 +308,7 @@ const Leave = () => {
     setApplyBalancesLoading(false);
     setApplyBalancesError(false);
     setLoadedApplyBalanceYear(null);
+    setApplyYearHasAllocations(true);
     setIsApplyModalOpen(false);
   };
 
@@ -298,6 +322,7 @@ const Leave = () => {
     setApplyBalancesLoading(false);
     setApplyBalancesError(false);
     setLoadedApplyBalanceYear(null);
+    setApplyYearHasAllocations(true);
     setApplyFormData({
       leave_type_id: leaveTypes[0]?.id || '',
       from_date: new Date().toISOString().substring(0, 10),
@@ -319,6 +344,14 @@ const Leave = () => {
     }
     if (new Date(applyFormData.to_date) < new Date(applyFormData.from_date)) {
       setModalError('Invalid leave date range: To Date cannot be earlier than From Date.');
+      return;
+    }
+    if (isCrossYearRequest) {
+      setModalError('Leave requests cannot span multiple calendar years. Please submit separate requests for each calendar year.');
+      return;
+    }
+    if (isYearUnconfigured) {
+      setModalError(`Leave allocations for ${applyFromYear} have not been configured yet. Please contact HR.`);
       return;
     }
     if (hasInsufficientBalance) {
@@ -390,8 +423,9 @@ const Leave = () => {
   };
 
   const handleOpenAdjustModal = () => {
+    const defaultEmployeeId = employees.length > 0 ? String(employees[0].id) : '';
     setAdjustFormData({
-      employee_id: employees[0]?.id || '',
+      employee_id: defaultEmployeeId,
       leave_type_id: leaveTypes[0]?.id || '',
       allocated_days: 12,
       used_days: 0,
@@ -401,6 +435,10 @@ const Leave = () => {
 
   const handleSaveAdjustBalance = async (e) => {
     e.preventDefault();
+    if (!adjustFormData.employee_id || !employees.some(emp => String(emp.id) === String(adjustFormData.employee_id))) {
+      setError('No valid employee selected for balance adjustment.');
+      return;
+    }
     setError('');
     setSuccessMessage('');
     try {
@@ -514,14 +552,14 @@ const Leave = () => {
       {/* Leave Balance Cards Grid */}
       <div>
         <h3 style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.75rem' }}>
-          My Leave Balances (2026)
+          My Leave Balances ({new Date().getFullYear()})
         </h3>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '1rem' }}>
           {balances.map((bal) => (
             <div key={bal.id} className="detail-card" style={{ padding: '1rem', marginBottom: 0 }}>
               <div style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>{bal.leave_type?.name}</span>
-                {bal.leave_type?.is_unpaid && (
+                <span>{bal.leave_type?.name || bal.type_name}</span>
+                {(bal.leave_type?.is_unpaid ?? Boolean(Number(bal.is_unpaid))) && (
                   <span style={{ fontSize: '0.65rem', backgroundColor: '#fee2e2', color: '#991b1b', padding: '0.1rem 0.3rem', borderRadius: '3px' }}>Unpaid</span>
                 )}
               </div>
@@ -620,32 +658,52 @@ const Leave = () => {
                   {requests.map((req) => (
                     <tr key={req.id}>
                       <td>
-                        <div style={{ fontWeight: 600 }}>{req.employee ? `${req.employee.first_name} ${req.employee.last_name}` : 'Self'}</div>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{req.employee?.employee_code}</div>
+                        <div style={{ fontWeight: 600 }}>
+                          {req.employee
+                            ? `${req.employee.first_name} ${req.employee.last_name}`
+                            : (req.first_name ? `${req.first_name} ${req.last_name || ''}`.trim() : 'Self')}
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                          {req.employee?.employee_code || req.employee_code || ''}
+                        </div>
                       </td>
-                      <td style={{ fontWeight: 500 }}>{req.leave_type?.name}</td>
+                      <td style={{ fontWeight: 500 }}>{req.leave_type?.name || req.leave_type_name || '-'}</td>
                       <td style={{ fontSize: '0.8rem', fontFamily: 'var(--font-mono)' }}>{formatDate(req.from_date)}</td>
                       <td style={{ fontSize: '0.8rem', fontFamily: 'var(--font-mono)' }}>{formatDate(req.to_date)}</td>
                       <td style={{ fontWeight: 600, color: 'var(--primary-color)' }}>{req.number_of_days}</td>
                       <td style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {req.reason}
                       </td>
-                      <td>{getStatusBadge(req.status)}</td>
+                      <td>
+                        <div>{getStatusBadge(req.status)}</div>
+                        {req.assigned_approver_name && ['Pending', 'Manager Approved'].includes(req.status) && (
+                          <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>
+                            Assigned: {req.assigned_approver_name}
+                          </div>
+                        )}
+                      </td>
                       <td style={{ textAlign: 'right' }}>
                         <div style={{ display: 'inline-flex', gap: '0.35rem', justifyContent: 'flex-end' }}>
-                          {/* Manager Approval Button (Pending -> Manager Approved) */}
-                          {canApprove && req.status === 'Pending' && req.employee_id !== user.employee?.id && (
+                          {/* Intermediate Approval Button (Assigned non-final approver or Super Admin) */}
+                          {activeTab === 'approvals' &&
+                            ['Pending', 'Manager Approved'].includes(req.status) &&
+                            req.employee_id !== user?.employee?.id &&
+                            !req.is_final_stage &&
+                            (req.is_current_approver || isSuperAdmin) && (
                             <button
                               className="btn-secondary"
                               onClick={() => handleManagerApprove(req.id)}
                               style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }}
                             >
-                              Manager Approve
+                              Approve
                             </button>
                           )}
 
-                          {/* HR Final Approval Button (Manager Approved -> Approved) */}
-                          {isHR && req.status === 'Manager Approved' && (
+                          {/* Final HR Admin Approval Button (Assigned HR Admin at final stage, or Super Admin override) */}
+                          {activeTab === 'approvals' &&
+                            ['Pending', 'Manager Approved'].includes(req.status) &&
+                            req.employee_id !== user?.employee?.id &&
+                            ((req.is_current_approver && req.is_final_stage) || isSuperAdmin) && (
                             <button
                               className="btn-success"
                               onClick={() => handleHRApprove(req.id)}
@@ -656,7 +714,10 @@ const Leave = () => {
                           )}
 
                           {/* Reject Button */}
-                          {canApprove && ['Pending', 'Manager Approved'].includes(req.status) && req.employee_id !== user.employee?.id && (
+                          {activeTab === 'approvals' &&
+                            ['Pending', 'Manager Approved'].includes(req.status) &&
+                            req.employee_id !== user?.employee?.id &&
+                            (req.is_current_approver || isSuperAdmin) && (
                             <button
                               className="btn-danger"
                               onClick={() => handleReject(req.id)}
@@ -667,7 +728,7 @@ const Leave = () => {
                           )}
 
                           {/* Cancel Button (Own pending request) */}
-                          {req.employee_id === user.employee?.id && ['Pending', 'Manager Approved'].includes(req.status) && (
+                          {req.employee_id === user?.employee?.id && req.status === 'Pending' && (
                             <button
                               className="btn-danger"
                               onClick={() => handleCancel(req.id)}
@@ -883,6 +944,40 @@ const Leave = () => {
                   </span>
                 </div>
 
+                {isCrossYearRequest && (
+                  <div
+                    role="alert"
+                    style={{
+                      backgroundColor: '#FEF2F2',
+                      border: '1px solid #FCA5A5',
+                      borderRadius: 'var(--radius-md)',
+                      padding: '0.75rem 0.9rem',
+                      fontSize: '0.825rem',
+                      color: '#991B1B',
+                      fontWeight: 500,
+                    }}
+                  >
+                    Leave requests cannot span multiple calendar years. Please submit separate requests for each calendar year.
+                  </div>
+                )}
+
+                {isYearUnconfigured && (
+                  <div
+                    role="alert"
+                    style={{
+                      backgroundColor: '#FFFBEB',
+                      border: '1px solid #FCD34D',
+                      borderRadius: 'var(--radius-md)',
+                      padding: '0.75rem 0.9rem',
+                      fontSize: '0.825rem',
+                      color: '#92400E',
+                      fontWeight: 500,
+                    }}
+                  >
+                    Leave allocations for {applyFromYear} have not been configured yet. Please contact HR.
+                  </div>
+                )}
+
                 {isInsufficientWarningVisible && hasInsufficientBalance && (
                   <div
                     role="alert"
@@ -964,7 +1059,11 @@ const Leave = () => {
                 <button type="button" className="btn-secondary" onClick={handleCloseApplyModal}>
                   Cancel
                 </button>
-                <button type="submit" className="btn-primary" disabled={hasInteractedWithApplyForm && hasInsufficientBalance}>
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={(hasInteractedWithApplyForm && hasInsufficientBalance) || isCrossYearRequest || isYearUnconfigured}
+                >
                   Submit Request
                 </button>
               </div>
@@ -987,18 +1086,34 @@ const Leave = () => {
                   <label className="form-label">
                     Employee <span style={{ color: '#ef4444' }}>*</span>
                   </label>
-                  <CustomSelect
-                    required
-                    value={adjustFormData.employee_id}
-                    onChange={(e) => setAdjustFormData({ ...adjustFormData, employee_id: e.target.value })}
-                    className="form-control"
-                  >
-                    {employees.map(emp => (
-                      <option key={emp.id} value={emp.id}>
-                        {emp.employee_code} — {emp.first_name} {emp.last_name}
-                      </option>
-                    ))}
-                  </CustomSelect>
+                  {employees.length === 0 ? (
+                    <div
+                      role="status"
+                      style={{
+                        backgroundColor: '#FFFBEB',
+                        border: '1px solid #FCD34D',
+                        borderRadius: 'var(--radius-md)',
+                        padding: '0.65rem 0.85rem',
+                        fontSize: '0.825rem',
+                        color: '#92400E',
+                      }}
+                    >
+                      No employees are available in your reporting hierarchy for balance adjustment.
+                    </div>
+                  ) : (
+                    <CustomSelect
+                      required
+                      value={adjustFormData.employee_id}
+                      onChange={(e) => setAdjustFormData({ ...adjustFormData, employee_id: e.target.value })}
+                      className="form-control"
+                    >
+                      {employees.map(emp => (
+                        <option key={emp.id} value={emp.id}>
+                          {emp.employee_code} — {emp.first_name} {emp.last_name}
+                        </option>
+                      ))}
+                    </CustomSelect>
+                  )}
                 </div>
 
                 <div className="form-group">
@@ -1052,7 +1167,11 @@ const Leave = () => {
                 <button type="button" className="btn-secondary" onClick={() => setIsAdjustModalOpen(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn-primary">
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={employees.length === 0 || !adjustFormData.employee_id}
+                >
                   Save Balance Adjustment
                 </button>
               </div>

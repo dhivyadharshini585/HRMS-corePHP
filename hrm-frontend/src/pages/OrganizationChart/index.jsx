@@ -12,10 +12,12 @@ import { ROUTES } from '../../constants/routes';
 import './OrganizationChart.css';
 
 // Single Node in the Tree Canvas
-const TreeNode = ({ node, collapsedMap, toggleCollapse, onInspectChain, canManageHierarchy, onReassign }) => {
+const TreeNode = ({ node, collapsedMap, toggleCollapse, onInspectChain, canManageHierarchy, currentUserEmployeeId, isSuperAdmin, isDescendantOfCaller, onReassign }) => {
   const isLeaf = !node.children || node.children.length === 0;
   const isCollapsed = collapsedMap[node.id] || false;
   const initials = (node.first_name?.[0] || '') + (node.last_name?.[0] || '');
+  const isCallerNode = Number(node.id) === currentUserEmployeeId;
+  const canReassignNode = canManageHierarchy && (isSuperAdmin || isDescendantOfCaller);
 
   const nodeClass = node.manager_id === null
     ? 'root-node'
@@ -69,7 +71,7 @@ const TreeNode = ({ node, collapsedMap, toggleCollapse, onInspectChain, canManag
             >
               🔍 Chain
             </button>
-            {canManageHierarchy && (
+            {canReassignNode && (
               <button
                 type="button"
                 className="reassign-node-btn"
@@ -105,6 +107,9 @@ const TreeNode = ({ node, collapsedMap, toggleCollapse, onInspectChain, canManag
                   toggleCollapse={toggleCollapse}
                   onInspectChain={onInspectChain}
                   canManageHierarchy={canManageHierarchy}
+                  currentUserEmployeeId={currentUserEmployeeId}
+                  isSuperAdmin={isSuperAdmin}
+                  isDescendantOfCaller={isDescendantOfCaller || isCallerNode}
                   onReassign={onReassign}
                 />
               </div>
@@ -119,10 +124,12 @@ const TreeNode = ({ node, collapsedMap, toggleCollapse, onInspectChain, canManag
 export default function OrganizationChart() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { hasRole } = useAuthContext();
+  const { user, hasRole } = useAuthContext();
 
-  const canManageHierarchy = hasRole('Super Admin') || hasRole('HR Admin') || hasRole('Manager');
-  const isAdmin = hasRole('Super Admin') || hasRole('HR Admin');
+  const isSuperAdmin = hasRole('Super Admin');
+  const canManageHierarchy = isSuperAdmin || hasRole('HR Admin') || hasRole('Manager');
+  const isAdmin = isSuperAdmin || hasRole('HR Admin');
+  const currentUserEmployeeId = user?.employee_id ? Number(user.employee_id) : null;
 
   const [treeData, setTreeData] = useState({ roots: [], orphans: [], total_employees: 0, active_employees: 0 });
   const [loading, setLoading] = useState(true);
@@ -402,18 +409,21 @@ export default function OrganizationChart() {
           >
             Collapse All
           </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => navigate(ROUTES.EMPLOYEES)}
-            style={{ fontSize: '0.85rem', padding: '0.4rem 0.8rem' }}
-          >
-            Employee Directory
-          </button>
+          {(canManageHierarchy || hasRole('HR Executive')) && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => navigate(ROUTES.EMPLOYEES)}
+              style={{ fontSize: '0.85rem', padding: '0.4rem 0.8rem' }}
+            >
+              Employee Directory
+            </button>
+          )}
         </div>
       </div>
 
       {/* Upward Chain Search Bar */}
+      {(canManageHierarchy || hasRole('HR Executive')) && (
       <div className="org-search-container">
         <form onSubmit={handleSearchSubmit} className="org-search-form">
           <input
@@ -444,6 +454,7 @@ export default function OrganizationChart() {
           </div>
         )}
       </div>
+      )}
 
       {/* Upward Reporting Chain Visualizer */}
       {chainResult && (
@@ -544,6 +555,9 @@ export default function OrganizationChart() {
                 toggleCollapse={toggleCollapse}
                 onInspectChain={(id) => executeSearch(id)}
                 canManageHierarchy={canManageHierarchy}
+                currentUserEmployeeId={currentUserEmployeeId}
+                isSuperAdmin={isSuperAdmin}
+                isDescendantOfCaller={false}
                 onReassign={(id) => openManageModal(id)}
               />
             ))}

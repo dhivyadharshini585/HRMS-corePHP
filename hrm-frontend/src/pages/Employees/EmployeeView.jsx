@@ -291,7 +291,7 @@ export default function EmployeeView() {
                     <span style={{ color: '#0FA6A6', fontWeight: 600 }}>
                       Login Account: Linked ({employee.user?.email || employee.email})
                     </span>
-                    {hasRole('Super Admin') && (
+                    {(hasRole('Super Admin') || hasRole('HR Admin')) && (
                       <button
                         className="btn-secondary"
                         style={{ padding: '0.25rem 0.75rem', fontSize: '0.8rem' }}
@@ -311,7 +311,7 @@ export default function EmployeeView() {
                     <span style={{ color: 'var(--text-secondary, #6b7280)' }}>
                       No Login Account
                     </span>
-                    {hasRole('Super Admin') && (
+                    {(hasRole('Super Admin') || hasRole('HR Admin')) && (
                       <button
                         className="btn-primary"
                         style={{ padding: '0.25rem 0.75rem', fontSize: '0.8rem' }}

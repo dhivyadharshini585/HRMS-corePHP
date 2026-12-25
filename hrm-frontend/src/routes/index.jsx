@@ -15,6 +15,7 @@ import AdminResetPassword from '../pages/Auth/AdminResetPassword';
 import ResetPassword from '../pages/Auth/ResetPassword';
 import VerifyRecoveryEmail from '../pages/Auth/VerifyRecoveryEmail';
 import SecuritySettings from '../pages/Settings/SecuritySettings';
+import AttendanceSettings from '../pages/Settings/AttendanceSettings';
 import ChangePassword from '../pages/Settings/ChangePassword';
 
 // Module pages
@@ -100,19 +101,29 @@ export const router = createBrowserRouter([
           // SELF-SERVICE CHANGE PASSWORD: all authenticated roles
           { path: ROUTES.CHANGE_PASSWORD, element: <ChangePassword /> },
 
-          // SECURITY SETTINGS: Super Admin, HR Admin
+          // SECURITY & ATTENDANCE SETTINGS: Super Admin, HR Admin
           {
             element: <ProtectedRoute roles={['Super Admin', 'HR Admin']} />,
-            children: [{ path: ROUTES.SECURITY_SETTINGS, element: <SecuritySettings /> }]
+            children: [
+              { path: ROUTES.SECURITY_SETTINGS, element: <SecuritySettings /> },
+              { path: ROUTES.ATTENDANCE_SETTINGS, element: <AttendanceSettings /> },
+            ]
           },
 
-          // EMPLOYEES DIRECTORY & CRUD: Super Admin, HR Admin, HR Executive, Manager, Finance/Payroll Admin
+          // EMPLOYEES DIRECTORY & VIEW: Super Admin, HR Admin, HR Executive, Manager, Finance/Payroll Admin
           {
             element: <ProtectedRoute roles={['Super Admin', 'HR Admin', 'HR Executive', 'Manager', 'Finance/Payroll Admin']} />,
             children: [
               { path: ROUTES.EMPLOYEES, element: <Employees /> },
-              { path: ROUTES.EMPLOYEE_ADD, element: <EmployeeForm /> },
               { path: ROUTES.EMPLOYEE_VIEW, element: <EmployeeView /> },
+            ]
+          },
+
+          // EMPLOYEE CREATE & EDIT: Super Admin, HR Admin, HR Executive only
+          {
+            element: <ProtectedRoute roles={['Super Admin', 'HR Admin', 'HR Executive']} />,
+            children: [
+              { path: ROUTES.EMPLOYEE_ADD, element: <EmployeeForm /> },
               { path: ROUTES.EMPLOYEE_EDIT, element: <EmployeeForm /> },
             ]
           },

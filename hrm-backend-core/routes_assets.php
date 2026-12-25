@@ -7,9 +7,67 @@ require_once __DIR__ . '/core/Auth.php';
 // ASSETS CRUD
 // ==========================================
 
+if (!function_exists('resolveAssetAccessScope')) {
+    function resolveAssetAccessScope(PDO $db, array $user): array {
+        $roles = $user['roles'] ?? [];
+        if (!empty($user['role']) && !in_array($user['role'], $roles, true)) {
+            $roles[] = $user['role'];
+        }
+        $userId = (int)($user['user_id'] ?? $user['id'] ?? 0);
+        $callerEmpId = !empty($user['employee_id'])
+            ? (int)$user['employee_id']
+            : (function_exists('getLoggedInEmployeeId') ? (int)getLoggedInEmployeeId($userId, $db) : 0);
+
+        if (in_array('Super Admin', $roles, true)) {
+            return ['type' => 'all', 'can_manage' => true, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => []];
+        }
+
+        if (in_array('HR Admin', $roles, true)) {
+            $hrScope = function_exists('resolveHrAdminHierarchyScope')
+                ? resolveHrAdminHierarchyScope($db, $user)
+                : ['caller_emp_id' => 0, 'team_ids' => []];
+            $hrEmpId = (int)($hrScope['caller_emp_id'] ?? 0);
+            $teamIds = array_values(array_map('intval', $hrScope['team_ids'] ?? []));
+            $allowedIds = $hrEmpId > 0 ? array_values(array_unique(array_merge([$hrEmpId], $teamIds))) : [];
+            return ['type' => 'hr_admin', 'can_manage' => true, 'caller_emp_id' => $hrEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        if (in_array('HR Executive', $roles, true)) {
+            $hrExecScope = function_exists('resolveHrExecutiveHierarchyScope')
+                ? resolveHrExecutiveHierarchyScope($db, $user)
+                : ['caller_emp_id' => 0, 'team_ids' => []];
+            $hreEmpId = (int)($hrExecScope['caller_emp_id'] ?? 0);
+            $teamIds = array_values(array_map('intval', $hrExecScope['team_ids'] ?? []));
+            $allowedIds = $hreEmpId > 0 ? array_values(array_unique(array_merge([$hreEmpId], $teamIds))) : [];
+            return ['type' => 'hr_executive', 'can_manage' => true, 'caller_emp_id' => $hreEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        if (in_array('Manager', $roles, true) && $callerEmpId > 0) {
+            $desc = function_exists('getEmployeeDescendantIds')
+                ? array_map('intval', getEmployeeDescendantIds($db, $callerEmpId))
+                : [];
+            $allowedIds = array_values(array_unique(array_merge([$callerEmpId], $desc)));
+            return ['type' => 'manager', 'can_manage' => false, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        return ['type' => 'self', 'can_manage' => false, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => $callerEmpId > 0 ? [$callerEmpId] : []];
+    }
+}
+
+if (!function_exists('requireAssetManagerOrFail')) {
+    function requireAssetManagerOrFail(array $scope): void {
+        if (empty($scope['can_manage'])) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Only Super Admin, HR Admin, or HR Executive can manage assets.']);
+            exit();
+        }
+    }
+}
+
 Router::get('/api/assets', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveAssetAccessScope($db, $user);
     
     $stmt = $db->query("
         SELECT a.*, 
@@ -24,6 +82,8 @@ Router::get('/api/assets', function() {
     
     $formatted = [];
     foreach ($assets as $a) {
+        $assigneeEmpId = $a['employee_id'] ? (int)$a['employee_id'] : 0;
+        $canSeeAssignee = $assigneeEmpId > 0 && ($scope['type'] === 'all' || in_array($assigneeEmpId, $scope['allowed_emp_ids'], true));
         $formatted[] = [
             'id' => $a['id'],
             'asset_id' => $a['asset_id'],
@@ -35,7 +95,7 @@ Router::get('/api/assets', function() {
             'status' => $a['status'],
             'created_at' => $a['created_at'],
             'updated_at' => $a['updated_at'],
-            'current_assignee' => $a['employee_id'] ? [
+            'current_assignee' => $canSeeAssignee ? [
                 'id' => $a['employee_id'],
                 'first_name' => $a['first_name'],
                 'last_name' => $a['last_name'],
@@ -53,8 +113,10 @@ Router::get('/api/assets', function() {
 });
 
 Router::post('/api/assets', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveAssetAccessScope($db, $user);
+    requireAssetManagerOrFail($scope);
     global $input;
     $data = $input ?: [];
     
@@ -89,8 +151,10 @@ Router::post('/api/assets', function() {
 });
 
 Router::put('/api/assets/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveAssetAccessScope($db, $user);
+    requireAssetManagerOrFail($scope);
     global $input;
     $data = $input ?: [];
     
@@ -112,15 +176,19 @@ Router::put('/api/assets/{id}', function($id) {
 });
 
 Router::delete('/api/assets/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveAssetAccessScope($db, $user);
+    requireAssetManagerOrFail($scope);
     $db->prepare("UPDATE assets SET deleted_at = NOW() WHERE id = ?")->execute([$id]);
     http_response_code(204);
 });
 
 Router::post('/api/assets/{id}/assign', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveAssetAccessScope($db, $user);
+    requireAssetManagerOrFail($scope);
     global $input;
     $data = $input ?: [];
     
@@ -128,6 +196,45 @@ Router::post('/api/assets/{id}/assign', function($id) {
         http_response_code(422);
         echo json_encode(['message' => 'Validation error', 'errors' => ['fields' => ['Required fields missing']]]);
         return;
+    }
+
+    $assetStmt = $db->prepare("SELECT id, status FROM assets WHERE id = ? AND deleted_at IS NULL LIMIT 1");
+    $assetStmt->execute([$id]);
+    $asset = $assetStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$asset) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Asset not found']);
+        return;
+    }
+    if ($asset['status'] === 'Assigned') {
+        http_response_code(422);
+        echo json_encode(['message' => 'Asset is already assigned']);
+        return;
+    }
+
+    $targetEmpId = (int)$data['employee_id'];
+    $empStmt = $db->prepare("SELECT id FROM employees WHERE id = ? AND deleted_at IS NULL LIMIT 1");
+    $empStmt->execute([$targetEmpId]);
+    if (!$empStmt->fetchColumn()) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Employee not found']);
+        return;
+    }
+
+    if ($scope['type'] === 'hr_admin') {
+        $auth = authorizeHrAdminTargetEmployee($db, $user, $targetEmpId, true);
+        if (empty($auth['ok'])) {
+            http_response_code(403);
+            echo json_encode(['message' => $auth['message'] ?? 'Unauthorized: Employee is outside your reporting hierarchy.']);
+            return;
+        }
+    } elseif ($scope['type'] === 'hr_executive') {
+        $auth = authorizeHrExecutiveTargetEmployee($db, $user, $targetEmpId, true);
+        if (empty($auth['ok'])) {
+            http_response_code(403);
+            echo json_encode(['message' => $auth['message'] ?? 'Unauthorized: Employee is outside your reporting hierarchy.']);
+            return;
+        }
     }
     
     $db->beginTransaction();
@@ -158,8 +265,10 @@ Router::post('/api/assets/{id}/assign', function($id) {
 });
 
 Router::post('/api/assets/{id}/return', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveAssetAccessScope($db, $user);
+    requireAssetManagerOrFail($scope);
     global $input;
     $data = $input ?: [];
     
@@ -167,6 +276,31 @@ Router::post('/api/assets/{id}/return', function($id) {
         http_response_code(422);
         echo json_encode(['message' => 'Validation error', 'errors' => ['returned_date' => ['Return date is required']]]);
         return;
+    }
+
+    $actStmt = $db->prepare("SELECT id, employee_id FROM asset_assignments WHERE asset_id = ? AND status = 'Active' LIMIT 1");
+    $actStmt->execute([$id]);
+    $activeAssign = $actStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$activeAssign) {
+        http_response_code(404);
+        echo json_encode(['message' => 'No active assignment found for this asset']);
+        return;
+    }
+
+    if ($scope['type'] === 'hr_admin') {
+        $auth = authorizeHrAdminTargetEmployee($db, $user, (int)$activeAssign['employee_id'], true);
+        if (empty($auth['ok'])) {
+            http_response_code(403);
+            echo json_encode(['message' => $auth['message'] ?? 'Unauthorized: Assignee is outside your reporting hierarchy.']);
+            return;
+        }
+    } elseif ($scope['type'] === 'hr_executive') {
+        $auth = authorizeHrExecutiveTargetEmployee($db, $user, (int)$activeAssign['employee_id'], true);
+        if (empty($auth['ok'])) {
+            http_response_code(403);
+            echo json_encode(['message' => $auth['message'] ?? 'Unauthorized: Assignee is outside your reporting hierarchy.']);
+            return;
+        }
     }
     
     $db->beginTransaction();
@@ -200,18 +334,33 @@ Router::post('/api/assets/{id}/return', function($id) {
 });
 
 Router::get('/api/asset-assignments', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveAssetAccessScope($db, $user);
+
+    $whereSql = '';
+    $params = [];
+    if ($scope['type'] !== 'all') {
+        if (empty($scope['allowed_emp_ids'])) {
+            echo json_encode(['data' => [], 'current_page' => 1, 'last_page' => 1, 'total' => 0]);
+            return;
+        }
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $whereSql = "WHERE aa.employee_id IN ($placeholders)";
+        $params = $scope['allowed_emp_ids'];
+    }
     
-    $stmt = $db->query("
+    $stmt = $db->prepare("
         SELECT aa.*, 
                a.name as asset_name, a.asset_id as asset_code, a.type as asset_type,
                e.first_name, e.last_name, e.employee_code
         FROM asset_assignments aa
         JOIN assets a ON aa.asset_id = a.id
         JOIN employees e ON aa.employee_id = e.id
+        $whereSql
         ORDER BY aa.id DESC
     ");
+    $stmt->execute($params);
     $assignments = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
     $formatted = [];

@@ -334,8 +334,8 @@ export default function EmployeeForm() {
             </div>
           </div>
 
-          {/* Section: Account Management (Super Admin Only, Existing Linked Employee) */}
-          {isEdit && hasRole('Super Admin') && currentEmployee?.user_id && (
+          {/* Section: Account Management (Super Admin & HR Admin, Existing Linked Employee) */}
+          {isEdit && (hasRole('Super Admin') || hasRole('HR Admin')) && currentEmployee?.user_id && (
             <>
               <h3 style={{ fontSize: '1rem', fontWeight: 600, margin: '1.5rem 0 1rem 0', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem' }}>Account Management</h3>
               <div className="form-grid">

@@ -8,8 +8,10 @@ require_once __DIR__ . '/core/Auth.php';
 // ==========================================
 
 Router::get('/api/onboarding', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.view', 'Unauthorized: You do not have permission to view onboarding records.')) {
+        return;
+    }
     
     // Support filtering and pagination
     $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
@@ -70,8 +72,10 @@ Router::get('/api/onboarding', function() {
 });
 
 Router::get('/api/onboarding/{id}', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.view', 'Unauthorized: You do not have permission to view onboarding details.')) {
+        return;
+    }
     
     $stmt = $db->prepare("
         SELECT 
@@ -155,8 +159,12 @@ Router::get('/api/onboarding/{id}', function($id) {
 });
 
 Router::post('/api/onboarding', function() {
-    $user_id = Auth::authenticate();
     $db = Database::getConnection();
+    $caller = function_exists('requireRecruitmentPermission') ? requireRecruitmentPermission($db, 'recruitment.onboarding.create', 'Unauthorized: You do not have permission to initiate onboarding.') : null;
+    if (!$caller) {
+        return;
+    }
+    $user_id = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
     global $input;
     $data = $input ?: [];
 
@@ -166,23 +174,28 @@ Router::post('/api/onboarding', function() {
         return;
     }
 
-    $olStmt = $db->prepare("SELECT candidate_id FROM offer_letters WHERE id = ?");
-    $olStmt->execute([$data['offer_letter_id']]);
+    $olStmt = $db->prepare("SELECT ol.candidate_id, ol.offer_status, c.deleted_at AS candidate_deleted_at FROM offer_letters ol LEFT JOIN candidates c ON ol.candidate_id = c.id WHERE ol.id = ? AND ol.deleted_at IS NULL");
+    $olStmt->execute([(int)$data['offer_letter_id']]);
     $offerLetter = $olStmt->fetch(PDO::FETCH_ASSOC);
 
-    if (!$offerLetter) {
+    if (!$offerLetter || $offerLetter['candidate_deleted_at'] !== null) {
         http_response_code(404);
-        echo json_encode(['message' => 'Offer letter not found']);
+        echo json_encode(['message' => 'Offer letter or candidate not found']);
+        return;
+    }
+    if (($offerLetter['offer_status'] ?? '') !== 'Accepted') {
+        http_response_code(400);
+        echo json_encode(['message' => 'Onboarding can only be started for an Accepted offer letter.']);
         return;
     }
 
     // Duplicate Onboarding Protection: check for active existing onboarding record
     $dupStmt = $db->prepare("
         SELECT id FROM onboardings
-        WHERE offer_letter_id = ? AND deleted_at IS NULL
+        WHERE (offer_letter_id = ? OR candidate_id = ?) AND deleted_at IS NULL
         LIMIT 1
     ");
-    $dupStmt->execute([$data['offer_letter_id']]);
+    $dupStmt->execute([(int)$data['offer_letter_id'], (int)$offerLetter['candidate_id']]);
     if ($dupStmt->fetch()) {
         http_response_code(400);
         echo json_encode(['message' => 'Onboarding has already been started for this offer letter.']);
@@ -229,132 +242,290 @@ Router::post('/api/onboarding', function() {
 });
 
 Router::put('/api/onboarding/{id}/cancel', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
-    $stmt = $db->prepare("UPDATE onboardings SET status = 'Cancelled' WHERE id = ?");
-    $stmt->execute([$id]);
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.update', 'Unauthorized: You do not have permission to cancel onboarding.')) {
+        return;
+    }
+    $onbId = (int)$id;
+    $checkStmt = $db->prepare("SELECT status FROM onboardings WHERE id = ? AND deleted_at IS NULL");
+    $checkStmt->execute([$onbId]);
+    $currentStatus = $checkStmt->fetchColumn();
+    if ($currentStatus === false) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Onboarding record not found']);
+        return;
+    }
+    if (in_array($currentStatus, ['Completed', 'Cancelled'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => "Cannot cancel onboarding in '$currentStatus' status."]);
+        return;
+    }
+    $stmt = $db->prepare("UPDATE onboardings SET status = 'Cancelled', updated_at = NOW() WHERE id = ? AND deleted_at IS NULL");
+    $stmt->execute([$onbId]);
     echo json_encode(['message' => 'Onboarding cancelled']);
 });
 
 Router::post('/api/onboarding/{id}/checklist/{itemId}/submit', function($id, $itemId) {
-    Auth::authenticate();
     $db = Database::getConnection();
-    
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.update', 'Unauthorized: You do not have permission to submit onboarding documents.')) {
+        return;
+    }
+    $onbId = (int)$id;
+    $cItemId = (int)$itemId;
+
+    $onbStmt = $db->prepare("SELECT status FROM onboardings WHERE id = ? AND deleted_at IS NULL");
+    $onbStmt->execute([$onbId]);
+    $onbStatus = $onbStmt->fetchColumn();
+    if ($onbStatus === false) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Onboarding record not found']);
+        return;
+    }
+    if (in_array($onbStatus, ['Cancelled', 'Completed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => "Cannot upload documents when onboarding is '$onbStatus'."]);
+        return;
+    }
+
+    $itemStmt = $db->prepare("SELECT ci.id, d.file_path AS old_file_path FROM onboarding_checklist_items ci LEFT JOIN onboarding_documents d ON ci.document_id = d.id WHERE ci.id = ? AND ci.onboarding_id = ?");
+    $itemStmt->execute([$cItemId, $onbId]);
+    $itemRow = $itemStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$itemRow) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Checklist item not found for this onboarding record']);
+        return;
+    }
+
     if (!isset($_FILES['document'])) {
         http_response_code(400);
         echo json_encode(['message' => 'Document file is required']);
         return;
     }
-    
-    $file = $_FILES['document'];
-    $uploadDir = __DIR__ . '/../storage/onboarding/';
-    if (!is_dir($uploadDir)) {
-        mkdir($uploadDir, 0755, true);
+
+    $uploadDir = __DIR__ . '/../storage/onboarding';
+    $stored = validateAndStoreUploadedDocument($_FILES['document'], ['pdf', 'jpg', 'jpeg', 'png', 'doc', 'docx'], 10 * 1024 * 1024, $uploadDir, 'doc_' . $onbId . '_' . $cItemId);
+    if (!$stored['ok']) {
+        http_response_code($stored['status'] ?? 400);
+        echo json_encode(['message' => $stored['message']]);
+        return;
     }
-    
-    $ext = pathinfo($file['name'], PATHINFO_EXTENSION);
-    $filename = uniqid('doc_') . '.' . $ext;
-    $dest = $uploadDir . $filename;
-    
-    if (move_uploaded_file($file['tmp_name'], $dest)) {
-        $db->beginTransaction();
-        try {
-            $relPath = 'storage/onboarding/' . $filename;
-            $docStmt = $db->prepare("
-                INSERT INTO onboarding_documents (onboarding_id, checklist_item_id, original_name, file_path, mime_type, file_size)
-                VALUES (?, ?, ?, ?, ?, ?)
-            ");
-            $docStmt->execute([$id, $itemId, $file['name'], $relPath, $file['type'], $file['size']]);
-            $docId = $db->lastInsertId();
-            
-            $itemStmt = $db->prepare("
-                UPDATE onboarding_checklist_items 
-                SET status = 'Submitted', document_id = ?
-                WHERE id = ? AND onboarding_id = ?
-            ");
-            $itemStmt->execute([$docId, $itemId, $id]);
-            
-            $db->commit();
-            echo json_encode(['message' => 'Document submitted successfully']);
-        } catch (Exception $e) {
+
+    $db->beginTransaction();
+    try {
+        $relPath = 'storage/onboarding/' . $stored['filename'];
+        $docStmt = $db->prepare("
+            INSERT INTO onboarding_documents (onboarding_id, checklist_item_id, original_name, file_path, mime_type, file_size)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ");
+        $docStmt->execute([$onbId, $cItemId, $stored['original_name'], $relPath, $stored['mime'], $stored['size']]);
+        $docId = $db->lastInsertId();
+
+        $updStmt = $db->prepare("
+            UPDATE onboarding_checklist_items
+            SET status = 'Submitted', document_id = ?
+            WHERE id = ? AND onboarding_id = ?
+        ");
+        $updStmt->execute([$docId, $cItemId, $onbId]);
+
+        $db->commit();
+    } catch (\Throwable $e) {
+        if ($db->inTransaction()) {
             $db->rollBack();
-            http_response_code(500);
-            echo json_encode(['message' => 'DB error: ' . $e->getMessage()]);
         }
-    } else {
+        @unlink($stored['full_path']);
         http_response_code(500);
-        echo json_encode(['message' => 'File upload failed']);
+        echo json_encode(['message' => 'DB error: ' . $e->getMessage()]);
+        return;
     }
+
+    if (!empty($itemRow['old_file_path'])) {
+        $oldSafe = resolveSafePathWithinBase($uploadDir, __DIR__ . '/../' . $itemRow['old_file_path']);
+        if ($oldSafe && $oldSafe !== $stored['full_path']) {
+            @unlink($oldSafe);
+        }
+    }
+
+    echo json_encode(['message' => 'Document submitted successfully']);
 });
 
 Router::put('/api/onboarding/{id}/checklist/{itemId}/verify', function($id, $itemId) {
-    $user_id = Auth::authenticate();
     $db = Database::getConnection();
+    $caller = function_exists('requireRecruitmentPermission') ? requireRecruitmentPermission($db, 'recruitment.onboarding.verify', 'Unauthorized: You do not have permission to verify onboarding items.') : null;
+    if (!$caller) {
+        return;
+    }
+    $user_id = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
+    $onbId = (int)$id;
+    $cItemId = (int)$itemId;
+
+    $checkStmt = $db->prepare("SELECT o.status AS onb_status, ci.status AS item_status FROM onboardings o JOIN onboarding_checklist_items ci ON ci.onboarding_id = o.id WHERE o.id = ? AND o.deleted_at IS NULL AND ci.id = ?");
+    $checkStmt->execute([$onbId, $cItemId]);
+    $row = $checkStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$row) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Onboarding checklist item not found']);
+        return;
+    }
+    if (in_array($row['onb_status'], ['Cancelled', 'Completed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => "Cannot verify items when onboarding is '{$row['onb_status']}'."]);
+        return;
+    }
+    if ($row['item_status'] !== 'Submitted') {
+        http_response_code(400);
+        echo json_encode(['message' => 'Only Submitted checklist items can be verified.']);
+        return;
+    }
     
     $stmt = $db->prepare("
         UPDATE onboarding_checklist_items 
         SET status = 'Verified', verified_by = ?, verified_at = NOW(), completed_at = NOW()
         WHERE id = ? AND onboarding_id = ?
     ");
-    $stmt->execute([$user_id, $itemId, $id]);
+    $stmt->execute([$user_id, $cItemId, $onbId]);
     echo json_encode(['message' => 'Item verified']);
 });
 
 Router::put('/api/onboarding/{id}/checklist/{itemId}/reject', function($id, $itemId) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.verify', 'Unauthorized: You do not have permission to reject onboarding items.')) {
+        return;
+    }
     global $input;
     $data = $input ?: [];
+    $onbId = (int)$id;
+    $cItemId = (int)$itemId;
+
+    $checkStmt = $db->prepare("SELECT o.status AS onb_status, ci.status AS item_status FROM onboardings o JOIN onboarding_checklist_items ci ON ci.onboarding_id = o.id WHERE o.id = ? AND o.deleted_at IS NULL AND ci.id = ?");
+    $checkStmt->execute([$onbId, $cItemId]);
+    $row = $checkStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$row) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Onboarding checklist item not found']);
+        return;
+    }
+    if (in_array($row['onb_status'], ['Cancelled', 'Completed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => "Cannot reject items when onboarding is '{$row['onb_status']}'."]);
+        return;
+    }
+    if ($row['item_status'] !== 'Submitted') {
+        http_response_code(400);
+        echo json_encode(['message' => 'Only Submitted checklist items can be rejected.']);
+        return;
+    }
     
     $stmt = $db->prepare("
         UPDATE onboarding_checklist_items 
         SET status = 'Rejected', remarks = ?
         WHERE id = ? AND onboarding_id = ?
     ");
-    $stmt->execute([$data['remarks'] ?? '', $itemId, $id]);
+    $stmt->execute([$data['remarks'] ?? '', $cItemId, $onbId]);
     echo json_encode(['message' => 'Item rejected']);
 });
 
 Router::put('/api/onboarding/{id}/it-account', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.update', 'Unauthorized: You do not have permission to update IT account tracking.')) {
+        return;
+    }
     global $input;
     $data = $input ?: [];
+    $onbId = (int)$id;
+    $newStatus = $data['status'] ?? '';
+    if (!in_array($newStatus, ['Pending', 'Completed', 'Not Applicable'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Invalid IT account status.']);
+        return;
+    }
+    $checkStmt = $db->prepare("SELECT status FROM onboardings WHERE id = ? AND deleted_at IS NULL");
+    $checkStmt->execute([$onbId]);
+    $onbStatus = $checkStmt->fetchColumn();
+    if ($onbStatus === false) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Onboarding record not found']);
+        return;
+    }
+    if (in_array($onbStatus, ['Cancelled', 'Completed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => "Cannot update IT account tracking when onboarding is '$onbStatus'."]);
+        return;
+    }
     
-    $stmt = $db->prepare("UPDATE onboardings SET it_account_status = ?, it_account_remarks = ? WHERE id = ?");
-    $stmt->execute([$data['status'], $data['remarks'] ?? '', $id]);
+    $stmt = $db->prepare("UPDATE onboardings SET it_account_status = ?, it_account_remarks = ? WHERE id = ? AND deleted_at IS NULL");
+    $stmt->execute([$newStatus, $data['remarks'] ?? '', $onbId]);
     echo json_encode(['message' => 'IT Account tracking updated']);
 });
 
 Router::put('/api/onboarding/{id}/laptop-allocation', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.update', 'Unauthorized: You do not have permission to update laptop allocation.')) {
+        return;
+    }
     global $input;
     $data = $input ?: [];
+    $onbId = (int)$id;
+    $newStatus = $data['status'] ?? '';
+    if (!in_array($newStatus, ['Pending', 'Completed', 'Not Applicable'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Invalid laptop allocation status.']);
+        return;
+    }
+    $checkStmt = $db->prepare("SELECT status FROM onboardings WHERE id = ? AND deleted_at IS NULL");
+    $checkStmt->execute([$onbId]);
+    $onbStatus = $checkStmt->fetchColumn();
+    if ($onbStatus === false) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Onboarding record not found']);
+        return;
+    }
+    if (in_array($onbStatus, ['Cancelled', 'Completed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => "Cannot update laptop allocation when onboarding is '$onbStatus'."]);
+        return;
+    }
     
-    $stmt = $db->prepare("UPDATE onboardings SET laptop_allocation_status = ?, laptop_allocation_remarks = ? WHERE id = ?");
-    $stmt->execute([$data['status'], $data['remarks'] ?? '', $id]);
+    $stmt = $db->prepare("UPDATE onboardings SET laptop_allocation_status = ?, laptop_allocation_remarks = ? WHERE id = ? AND deleted_at IS NULL");
+    $stmt->execute([$newStatus, $data['remarks'] ?? '', $onbId]);
     echo json_encode(['message' => 'Laptop Allocation tracking updated']);
 });
 
 Router::post('/api/onboarding/{id}/create-employee', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    $caller = function_exists('requireRecruitmentPermission') ? requireRecruitmentPermission($db, 'recruitment.onboarding.create', 'Unauthorized: You do not have permission to create employees from onboarding.') : null;
+    if (!$caller) {
+        return;
+    }
+    if (!function_exists('callerHasAnyRole') || !callerHasAnyRole($caller, ['Super Admin', 'HR Admin', 'HR Executive'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Insufficient employee creation permissions.']);
+        return;
+    }
+    $onbId = (int)$id;
     
-    $stmt = $db->prepare("SELECT c.* FROM onboardings o JOIN candidates c ON o.candidate_id = c.id WHERE o.id = ?");
-    $stmt->execute([$id]);
+    $stmt = $db->prepare("SELECT o.status AS onb_status, o.employee_id AS existing_employee_id, c.* FROM onboardings o JOIN candidates c ON o.candidate_id = c.id WHERE o.id = ? AND o.deleted_at IS NULL AND c.deleted_at IS NULL");
+    $stmt->execute([$onbId]);
     $candidate = $stmt->fetch(PDO::FETCH_ASSOC);
     
     if (!$candidate) {
         http_response_code(404);
-        echo json_encode(['message' => 'Candidate not found']);
+        echo json_encode(['message' => 'Onboarding or candidate not found']);
+        return;
+    }
+    if (in_array($candidate['onb_status'], ['Cancelled', 'Completed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => "Cannot create employee from '{$candidate['onb_status']}' onboarding."]);
+        return;
+    }
+    if (!empty($candidate['existing_employee_id'])) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Employee record has already been created for this onboarding.']);
         return;
     }
     
     $db->beginTransaction();
     try {
-        // Check if employee with this email already exists
-        $checkStmt = $db->prepare("SELECT id FROM employees WHERE email = ?");
+        $checkStmt = $db->prepare("SELECT id FROM employees WHERE email = ? AND deleted_at IS NULL");
         $checkStmt->execute([$candidate['email']]);
         $existingEmp = $checkStmt->fetch(PDO::FETCH_ASSOC);
         
@@ -365,7 +536,7 @@ Router::post('/api/onboarding/{id}/create-employee', function($id) {
                 INSERT INTO employees (first_name, last_name, email, phone, designation_id, department_id, employee_code, employment_status, date_of_joining, created_at)
                 VALUES (?, ?, ?, ?, (SELECT designation_id FROM job_openings WHERE id = ?), (SELECT department_id FROM job_openings WHERE id = ?), ?, 'Active', CURRENT_DATE, NOW())
             ");
-            $empCode = 'EMP-' . str_pad(rand(1, 9999), 4, '0', STR_PAD_LEFT);
+            $empCode = 'EMP-' . str_pad((string)random_int(1000, 9999), 4, '0', STR_PAD_LEFT);
             $empStmt->execute([
                 $candidate['first_name'], $candidate['last_name'], $candidate['email'], $candidate['phone'], 
                 $candidate['job_opening_id'], $candidate['job_opening_id'], $empCode
@@ -373,8 +544,8 @@ Router::post('/api/onboarding/{id}/create-employee', function($id) {
             $empId = $db->lastInsertId();
         }
         
-        $updStmt = $db->prepare("UPDATE onboardings SET employee_id = ? WHERE id = ?");
-        $updStmt->execute([$empId, $id]);
+        $updStmt = $db->prepare("UPDATE onboardings SET employee_id = ?, updated_at = NOW() WHERE id = ? AND deleted_at IS NULL");
+        $updStmt->execute([$empId, $onbId]);
         
         $db->commit();
         echo json_encode(['message' => 'Employee record linked successfully', 'employee_id' => $empId]);
@@ -386,35 +557,76 @@ Router::post('/api/onboarding/{id}/create-employee', function($id) {
 });
 
 Router::put('/api/onboarding/{id}/complete', function($id) {
-    Auth::authenticate();
     $db = Database::getConnection();
-    $stmt = $db->prepare("UPDATE onboardings SET status = 'Completed', completed_at = NOW() WHERE id = ?");
-    $stmt->execute([$id]);
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.complete', 'Unauthorized: You do not have permission to complete onboarding.')) {
+        return;
+    }
+    $onbId = (int)$id;
+    $checkStmt = $db->prepare("SELECT status, employee_id, it_account_status, laptop_allocation_status FROM onboardings WHERE id = ? AND deleted_at IS NULL");
+    $checkStmt->execute([$onbId]);
+    $onb = $checkStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$onb) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Onboarding record not found']);
+        return;
+    }
+    if (in_array($onb['status'], ['Cancelled', 'Completed'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => "Cannot complete onboarding in '{$onb['status']}' status."]);
+        return;
+    }
+    if (empty($onb['employee_id'])) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Employee record must be created before completing onboarding.']);
+        return;
+    }
+    if (!in_array($onb['it_account_status'], ['Completed', 'Not Applicable'], true)
+        || !in_array($onb['laptop_allocation_status'], ['Completed', 'Not Applicable'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => 'IT account and laptop allocation must be Completed or Not Applicable before completing onboarding.']);
+        return;
+    }
+    $pendingStmt = $db->prepare("SELECT COUNT(*) FROM onboarding_checklist_items WHERE onboarding_id = ? AND status NOT IN ('Verified', 'Not Applicable')");
+    $pendingStmt->execute([$onbId]);
+    if ((int)$pendingStmt->fetchColumn() > 0) {
+        http_response_code(400);
+        echo json_encode(['message' => 'All checklist items must be Verified or Not Applicable before completing onboarding.']);
+        return;
+    }
+
+    $stmt = $db->prepare("UPDATE onboardings SET status = 'Completed', completed_at = NOW(), updated_at = NOW() WHERE id = ? AND deleted_at IS NULL");
+    $stmt->execute([$onbId]);
     echo json_encode(['message' => 'Onboarding completed']);
 });
 
 Router::get('/api/onboarding/{id}/checklist/{itemId}/download', function($id, $itemId) {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.view', 'Unauthorized: You do not have permission to download onboarding documents.')) {
+        return;
+    }
+    $onbId = (int)$id;
+    $cItemId = (int)$itemId;
     
-    $stmt = $db->prepare("SELECT d.file_path, d.original_name FROM onboarding_documents d JOIN onboarding_checklist_items ci ON d.id = ci.document_id WHERE ci.id = ? AND ci.onboarding_id = ?");
-    $stmt->execute([$itemId, $id]);
+    $stmt = $db->prepare("SELECT d.file_path, d.original_name, d.mime_type FROM onboarding_documents d JOIN onboarding_checklist_items ci ON d.id = ci.document_id JOIN onboardings o ON ci.onboarding_id = o.id WHERE ci.id = ? AND ci.onboarding_id = ? AND o.deleted_at IS NULL");
+    $stmt->execute([$cItemId, $onbId]);
     $doc = $stmt->fetch(PDO::FETCH_ASSOC);
-    
-    if (!$doc || !file_exists(__DIR__ . '/../' . $doc['file_path'])) {
+
+    $uploadDir = __DIR__ . '/../storage/onboarding';
+    $safePath = ($doc && !empty($doc['file_path'])) ? resolveSafePathWithinBase($uploadDir, __DIR__ . '/../' . $doc['file_path']) : null;
+    if (!$safePath) {
         http_response_code(404);
         echo json_encode(['message' => 'Document not found']);
         return;
     }
-    
-    $filePath = __DIR__ . '/../' . $doc['file_path'];
+
+    $downloadName = sanitizeDownloadFilename((string)($doc['original_name'] ?? ''), 'document');
+    header('X-Content-Type-Options: nosniff');
     header('Content-Description: File Transfer');
-    header('Content-Type: application/octet-stream');
-    header('Content-Disposition: attachment; filename="'.basename($doc['original_name']).'"');
+    header('Content-Type: ' . (!empty($doc['mime_type']) ? $doc['mime_type'] : 'application/octet-stream'));
+    header('Content-Disposition: attachment; filename="' . $downloadName . '"');
     header('Expires: 0');
     header('Cache-Control: must-revalidate');
     header('Pragma: public');
-    header('Content-Length: ' . filesize($filePath));
-    readfile($filePath);
-    exit;
+    header('Content-Length: ' . filesize($safePath));
+    readfile($safePath);
 });

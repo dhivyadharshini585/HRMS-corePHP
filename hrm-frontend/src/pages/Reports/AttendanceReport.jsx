@@ -52,8 +52,8 @@ export default function AttendanceReport() {
       if (filters.date_from) params.date_from = filters.date_from;
       if (filters.date_to) params.date_to = filters.date_to;
       if (filters.status) params.status = filters.status;
-      if (filters.department_id) params.department_id = filters.department_id;
-      if (filters.employee_id) params.employee_id = filters.employee_id;
+      if (canFilterEmployeeOrDept && filters.department_id) params.department_id = filters.department_id;
+      if (canFilterEmployeeOrDept && filters.employee_id) params.employee_id = filters.employee_id;
 
       const res = await reportService.getAttendanceReport(params);
       setReportData(res.data || []);
@@ -83,8 +83,8 @@ export default function AttendanceReport() {
       if (filters.date_from) params.date_from = filters.date_from;
       if (filters.date_to) params.date_to = filters.date_to;
       if (filters.status) params.status = filters.status;
-      if (filters.department_id) params.department_id = filters.department_id;
-      if (filters.employee_id) params.employee_id = filters.employee_id;
+      if (canFilterEmployeeOrDept && filters.department_id) params.department_id = filters.department_id;
+      if (canFilterEmployeeOrDept && filters.employee_id) params.employee_id = filters.employee_id;
 
       const blob = await reportService.exportAttendanceReport(params);
       const url = window.URL.createObjectURL(new Blob([blob], { type: 'text/csv' }));

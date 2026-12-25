@@ -289,6 +289,39 @@ function callEndpoint(string $method, string $uri, ?int $userId, array $payload 
 
         require ' . var_export("$backendDir/core/Auth.php", true) . ';
         require ' . var_export("$backendDir/routes_organization.php", true) . ';
+        if (!function_exists("resolveHrAdminHierarchyScope")) {
+            function resolveHrAdminHierarchyScope(PDO $db, array $caller): ?array {
+                $roles = $caller["roles"] ?? [];
+                if (!empty($caller["role"]) && !in_array($caller["role"], $roles, true)) {
+                    $roles[] = $caller["role"];
+                }
+                if (in_array("Super Admin", $roles, true) || !in_array("HR Admin", $roles, true)) {
+                    return null;
+                }
+                $callerEmpId = !empty($caller["employee_id"]) ? (int)$caller["employee_id"] : 0;
+                $teamIds = ($callerEmpId > 0 && function_exists("getEmployeeDescendantIds"))
+                    ? array_values(array_filter(
+                        array_unique(array_map("intval", getEmployeeDescendantIds($db, $callerEmpId))),
+                        function ($id) use ($callerEmpId) { return $id !== $callerEmpId; }
+                    ))
+                    : [];
+                return ["is_hr_admin" => true, "caller_emp_id" => $callerEmpId, "team_ids" => $teamIds];
+            }
+        }
+        if (!function_exists("authorizeHrAdminTargetEmployee")) {
+            function authorizeHrAdminTargetEmployee(PDO $db, array $caller, int $targetEmpId, bool $allowSelf = false): array {
+                $scope = resolveHrAdminHierarchyScope($db, $caller);
+                if ($scope === null) { return ["ok" => true]; }
+                if ($scope["caller_emp_id"] <= 0 || $targetEmpId <= 0) {
+                    return ["ok" => false, "status" => 403, "message" => "Unauthorized: Employee is outside your reporting hierarchy."];
+                }
+                if ($allowSelf && $targetEmpId === $scope["caller_emp_id"]) { return ["ok" => true]; }
+                if (!in_array($targetEmpId, $scope["team_ids"], true)) {
+                    return ["ok" => false, "status" => 403, "message" => "Unauthorized: Employee is outside your reporting hierarchy."];
+                }
+                return ["ok" => true];
+            }
+        }
         require ' . var_export("$backendDir/routes_attendance.php", true) . ';
         require ' . var_export("$backendDir/routes_attendance_corrections.php", true) . ';
 
@@ -330,7 +363,12 @@ $createdCorrIds = [];
 $createdUserIds = [];
 $createdEmpIds = [];
 
+$origMgrParentId = (int)$mgrFixture['manager_id'];
+
 try {
+    // Scope synthetic Manager under HR Admin for hierarchy-isolated HR Admin workflow tests
+    $db->prepare("UPDATE employees SET manager_id = :hr_emp_id WHERE id = :mgr_id")
+       ->execute(['hr_emp_id' => $hrAdminEmpId, 'mgr_id' => $managerEmpId]);
     // -------------------------------------------------------------------------
     // TEST A: Self-action prevention for Ordinary Employee
     // -------------------------------------------------------------------------
@@ -506,14 +544,19 @@ try {
     $corr2 = $sub2['data']['id'] ?? null;
     if ($corr2) $createdCorrIds[] = $corr2;
 
-    // Manager approves with adjusted approved_check_out (17:00:00 instead of requested 18:00:00 -> 8.00 hours)
+    // Manager approves intermediate stage, then HR Admin finalizes with adjusted approved_check_out (17:00:00 -> 8.00 hours)
     $mgrApp = callEndpoint('PUT', "/api/attendance/corrections/$corr2/approve", $managerUserId, [
-        'remarks' => 'Approved departure capped at official scheduled shift end.',
+        'remarks' => 'Approved departure capped at official scheduled shift end.'
+    ]);
+    assertTest(isset($mgrApp['data']['status']) && $mgrApp['data']['status'] === 'Stage Approved',
+        "Reporting manager approves Pending request and forwards to HR Admin (200 OK)");
+    $hrFinalApp = callEndpoint('PUT', "/api/attendance/corrections/$corr2/approve", $hrAdminUserId, [
+        'remarks' => 'Final HR Admin approval with adjusted check-out.',
         'approved_check_out' => '2026-10-16 17:00:00'
     ]);
-    assertTest(isset($mgrApp['data']['status']) && $mgrApp['data']['status'] === 'Approved', 
-        "Reporting manager directly approves Pending request (200 OK)");
-    assertTest((float)$mgrApp['data']['working_hours'] === 8.00, 
+    assertTest(isset($hrFinalApp['data']['status']) && $hrFinalApp['data']['status'] === 'Approved',
+        "HR Admin finalizes forwarded request (200 OK)");
+    assertTest((float)$hrFinalApp['data']['working_hours'] === 8.00,
         "Working hours calculated to 8.00 hours based on reviewer-adjusted approved_check_out");
 
     // -------------------------------------------------------------------------
@@ -846,12 +889,12 @@ try {
     $corrSubMgr = $subSubMgr['data']['id'] ?? null;
     if ($corrSubMgr) $createdCorrIds[] = $corrSubMgr;
 
-    // Reporting manager (pure manager, no HR role) attempts approval under ordinary workflow
+    // Reporting manager approves intermediate stage of subordinate manager correction -> forwards to HR Admin (Stage Approved)
     $mgrOrdApp = callEndpoint('PUT', "/api/attendance/corrections/$corrSubMgr/approve", $managerUserId, [
-        'remarks' => 'Manager attempting to approve subordinate manager correction'
+        'remarks' => 'Manager approving intermediate stage of subordinate manager correction'
     ]);
-    assertTest(isset($mgrOrdApp['error']) && strpos($mgrOrdApp['error'], 'reviewed directly by authorized HR reviewers') !== false, 
-        "Reporting manager under ordinary workflow cannot approve manager correction (403 Forbidden)");
+    assertTest(isset($mgrOrdApp['data']['status']) && $mgrOrdApp['data']['status'] === 'Stage Approved',
+        "Reporting manager approves intermediate stage of subordinate manager correction (Stage Approved)");
 
     // Reporting manager attempts rejection under ordinary workflow
     $mgrOrdRej = callEndpoint('PUT', "/api/attendance/corrections/$corrSubMgr/reject", $managerUserId, [
@@ -915,12 +958,17 @@ try {
     assertTest(isset($hrBypassRej['error']) && strpos($hrBypassRej['error'], 'not authorized to reject this pending correction') !== false, 
         "HR reviewer cannot bypass reporting manager for ordinary employee's Pending rejection (403 Forbidden)");
 
-    // Reporting manager can approve ordinary employee request directly
+    // Reporting manager can approve ordinary employee request (forwards to Stage Approved), then HR Admin finalizes
     $mgrAppOrdSuccess = callEndpoint('PUT', "/api/attendance/corrections/$corrOrdBypass/approve", $managerUserId, [
         'remarks' => 'Direct reporting manager approving ordinary employee request'
     ]);
-    assertTest(isset($mgrAppOrdSuccess['data']['status']) && $mgrAppOrdSuccess['data']['status'] === 'Approved', 
-        "Reporting manager directly approves ordinary employee's Pending correction (200 OK)");
+    assertTest(isset($mgrAppOrdSuccess['data']['status']) && $mgrAppOrdSuccess['data']['status'] === 'Stage Approved',
+        "Reporting manager approves ordinary employee's Pending correction and forwards (200 OK)");
+    $hrFinalOrdSuccess = callEndpoint('PUT', "/api/attendance/corrections/$corrOrdBypass/approve", $hrAdminUserId, [
+        'remarks' => 'HR Admin finalizing forwarded ordinary employee request'
+    ]);
+    assertTest(isset($hrFinalOrdSuccess['data']['status']) && $hrFinalOrdSuccess['data']['status'] === 'Approved',
+        "HR Admin finalizes forwarded ordinary employee request (200 OK)");
 
     // -------------------------------------------------------------------------
     // 10.7: Failed Actions Leave No Partial Updates or Audit-History Records
@@ -1009,16 +1057,23 @@ try {
     $corrNoMgr1 = $subNoMgr1['data']['id'] ?? null;
     if ($corrNoMgr1) $createdCorrIds[] = $corrNoMgr1;
 
-    // Authorized HR directly approves request for employee without manager
-    $hrAppNoMgr = callEndpoint('PUT', "/api/attendance/corrections/$corrNoMgr1/approve", $hrAdminUserId, [
-        'remarks' => 'HR direct approval granted because employee has no reporting manager.'
+    // HR Admin (hierarchy-scoped) is blocked for employee without reporting hierarchy (403)
+    $hrAdminDeniedNoMgr1 = callEndpoint('PUT', "/api/attendance/corrections/$corrNoMgr1/approve", $hrAdminUserId, [
+        'remarks' => 'HR Admin attempting approval outside hierarchy'
+    ]);
+    assertTest(isset($hrAdminDeniedNoMgr1['error']) && strpos($hrAdminDeniedNoMgr1['error'], 'outside your reporting hierarchy') !== false,
+        "HR Admin receives 403 for employee without reporting hierarchy on approve");
+
+    // Super Admin retains organization-wide handling for employee without manager
+    $hrAppNoMgr = callEndpoint('PUT', "/api/attendance/corrections/$corrNoMgr1/approve", $hrUserId, [
+        'remarks' => 'Super Admin direct approval granted because employee has no reporting manager.'
     ]);
     assertTest(isset($hrAppNoMgr['data']['status']) && $hrAppNoMgr['data']['status'] === 'Approved', 
-        "Authorized HR directly approves Pending correction for employee without manager (200 OK)");
+        "Super Admin directly approves Pending correction for employee without manager (200 OK)");
     assertTest((float)$hrAppNoMgr['data']['working_hours'] === 9.00, 
-        "Working hours recalculated accurately to 9.00 hours on HR direct approval");
+        "Working hours recalculated accurately to 9.00 hours on Super Admin direct approval");
 
-    // K.2: Direct HR Rejection for employee with no manager
+    // K.2: Direct Super Admin Rejection for employee with no manager (and HR Admin 403 check)
     $db->exec("
         INSERT INTO attendances (employee_id, attendance_date, check_in, check_out, working_minutes, status, created_at, updated_at)
         VALUES ($noMgrEmpId, '2026-10-25', '2026-10-25 10:00:00', '2026-10-25 17:00:00', 420, 'Present', NOW(), NOW())
@@ -1035,11 +1090,17 @@ try {
     $corrNoMgr2 = $subNoMgr2['data']['id'] ?? null;
     if ($corrNoMgr2) $createdCorrIds[] = $corrNoMgr2;
 
-    $hrRejNoMgr = callEndpoint('PUT', "/api/attendance/corrections/$corrNoMgr2/reject", $hrAdminUserId, [
-        'remarks' => 'Badge telemetry does not confirm early check-in; rejected by HR.'
+    $hrAdminDeniedNoMgr2 = callEndpoint('PUT', "/api/attendance/corrections/$corrNoMgr2/reject", $hrAdminUserId, [
+        'remarks' => 'HR Admin attempting rejection outside hierarchy'
+    ]);
+    assertTest(isset($hrAdminDeniedNoMgr2['error']) && strpos($hrAdminDeniedNoMgr2['error'], 'outside your reporting hierarchy') !== false,
+        "HR Admin receives 403 for employee without reporting hierarchy on reject");
+
+    $hrRejNoMgr = callEndpoint('PUT', "/api/attendance/corrections/$corrNoMgr2/reject", $hrUserId, [
+        'remarks' => 'Badge telemetry does not confirm early check-in; rejected by Super Admin.'
     ]);
     assertTest(isset($hrRejNoMgr['data']['status']) && $hrRejNoMgr['data']['status'] === 'Rejected', 
-        "Authorized HR directly rejects Pending correction for employee without manager (200 OK)");
+        "Super Admin directly rejects Pending correction for employee without manager (200 OK)");
 
     // Live attendances remains untouched after HR rejection
     $liveAttNoMgr2 = $db->query("SELECT * FROM attendances WHERE id = $attNoMgr2")->fetch(PDO::FETCH_ASSOC);
@@ -1404,6 +1465,8 @@ try {
             $eList = implode(',', $createdEmpIds);
             $db->exec("DELETE FROM employees WHERE id IN ($eList)");
         }
+        $db->prepare("UPDATE employees SET manager_id = :orig_mgr_id WHERE id = :mgr_id")
+           ->execute(['orig_mgr_id' => $origMgrParentId, 'mgr_id' => $managerEmpId]);
         echo "\n>>> Cleanup Complete: All isolated test records removed cleanly from '$testDbName'. <<<\n";
     }
 }

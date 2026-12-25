@@ -1,8 +1,79 @@
 <?php
 // routes_reports.php
 
+if (!function_exists('resolveAttendanceReportScope')) {
+    /**
+     * Resolves Manager reporting-hierarchy scope for Attendance Report & Export.
+     *
+     * @return array{ok:bool, restricted?:bool, team_ids?:int[], status?:int, message?:string}
+     */
+    function resolveAttendanceReportScope(PDO $db, array $caller, $requestedEmployeeId): array {
+        $roles = $caller['roles'] ?? [];
+        if (!empty($caller['role']) && !in_array($caller['role'], $roles, true)) {
+            $roles[] = $caller['role'];
+        }
+
+        $hasFullAccess = !empty(array_intersect($roles, [
+            'Super Admin',
+            'Finance/Payroll Admin',
+            'Payroll Admin',
+        ]));
+        if ($hasFullAccess) {
+            return ['ok' => true, 'restricted' => false, 'team_ids' => []];
+        }
+
+        $isHierarchyScoped = !empty(array_intersect($roles, ['HR Admin', 'HR Executive', 'Manager']));
+
+        $userId = (int)($caller['user_id'] ?? $caller['id'] ?? 0);
+        $callerEmpId = !empty($caller['employee_id'])
+            ? (int)$caller['employee_id']
+            : (function_exists('getLoggedInEmployeeId') ? (int)getLoggedInEmployeeId($userId, $db) : 0);
+
+        if (!$isHierarchyScoped) {
+            $selfIds = $callerEmpId > 0 ? [$callerEmpId] : [];
+            if ($requestedEmployeeId !== null && $requestedEmployeeId !== '') {
+                if ($callerEmpId <= 0 || !is_numeric($requestedEmployeeId) || (int)$requestedEmployeeId !== $callerEmpId) {
+                    return [
+                        'ok' => false,
+                        'status' => 403,
+                        'message' => 'Unauthorized: You can only view your own attendance report.',
+                    ];
+                }
+            }
+            return [
+                'ok' => true,
+                'restricted' => true,
+                'team_ids' => $selfIds,
+            ];
+        }
+
+        $teamIds = ($callerEmpId > 0 && function_exists('getEmployeeDescendantIds'))
+            ? array_values(array_filter(
+                array_unique(array_map('intval', getEmployeeDescendantIds($db, $callerEmpId))),
+                function ($id) use ($callerEmpId) { return $id !== $callerEmpId; }
+            ))
+            : [];
+
+        if ($requestedEmployeeId !== null && $requestedEmployeeId !== '') {
+            if ($callerEmpId <= 0 || !is_numeric($requestedEmployeeId) || !in_array((int)$requestedEmployeeId, $teamIds, true)) {
+                return [
+                    'ok' => false,
+                    'status' => 403,
+                    'message' => 'Unauthorized: Employee is outside your reporting hierarchy.',
+                ];
+            }
+        }
+
+        return [
+            'ok' => true,
+            'restricted' => true,
+            'team_ids' => $teamIds,
+        ];
+    }
+}
+
 Router::get('/api/reports/attendance', function() {
-    Auth::authenticate();
+    $caller = Auth::user();
     $db = Database::getConnection();
     
     // Filters
@@ -11,6 +82,30 @@ Router::get('/api/reports/attendance', function() {
     $status = $_GET['status'] ?? null;
     $departmentId = $_GET['department_id'] ?? null;
     $employeeId = $_GET['employee_id'] ?? null;
+
+    $scope = resolveAttendanceReportScope($db, $caller, $employeeId);
+    if (!$scope['ok']) {
+        http_response_code($scope['status']);
+        echo json_encode(['message' => $scope['message']]);
+        return;
+    }
+
+    if ($scope['restricted'] && empty($scope['team_ids'])) {
+        echo json_encode([
+            'data' => [],
+            'summary' => [
+                'total_records' => 0,
+                'total_working_hours' => 0,
+                'avg_working_hours' => 0,
+                'late_count' => 0,
+                'overtime_count' => 0,
+            ],
+            'current_page' => 1,
+            'last_page' => 1,
+            'total' => 0,
+        ]);
+        return;
+    }
     
     $query = "
         SELECT a.*, 
@@ -24,6 +119,16 @@ Router::get('/api/reports/attendance', function() {
     ";
     
     $params = [];
+
+    if ($scope['restricted']) {
+        $inPlaceholders = [];
+        foreach ($scope['team_ids'] as $idx => $tid) {
+            $key = 'team_id_' . $idx;
+            $inPlaceholders[] = ':' . $key;
+            $params[$key] = $tid;
+        }
+        $query .= " AND e.deleted_at IS NULL AND a.employee_id IN (" . implode(',', $inPlaceholders) . ")";
+    }
     
     if ($dateFrom) {
         $query .= " AND a.attendance_date >= :date_from";
@@ -104,8 +209,81 @@ Router::get('/api/reports/attendance', function() {
     ]);
 });
 
+if (!function_exists('resolveLeaveReportScope')) {
+    /**
+     * Resolves HR Admin reporting-hierarchy scope for Leave Report & Export.
+     * Preserves Super Admin and all other roles' existing behavior.
+     *
+     * @return array{ok:bool, restricted?:bool, team_ids?:int[], status?:int, message?:string}
+     */
+    function resolveLeaveReportScope(PDO $db, array $caller, $requestedEmployeeId): array {
+        $roles = $caller['roles'] ?? [];
+        if (!empty($caller['role']) && !in_array($caller['role'], $roles, true)) {
+            $roles[] = $caller['role'];
+        }
+
+        if (!empty(array_intersect($roles, ['Super Admin', 'Finance/Payroll Admin', 'Payroll Admin']))) {
+            return ['ok' => true, 'restricted' => false, 'team_ids' => []];
+        }
+
+        $hrScope = null;
+        if (in_array('HR Admin', $roles, true)) {
+            $hrScope = function_exists('resolveHrAdminHierarchyScope')
+                ? resolveHrAdminHierarchyScope($db, $caller)
+                : ['is_hr_admin' => true, 'caller_emp_id' => 0, 'team_ids' => []];
+        } elseif (in_array('HR Executive', $roles, true)) {
+            $hrScope = function_exists('resolveHrExecutiveHierarchyScope')
+                ? resolveHrExecutiveHierarchyScope($db, $caller)
+                : ['is_hr_executive' => true, 'caller_emp_id' => 0, 'team_ids' => []];
+        } elseif (in_array('Manager', $roles, true)) {
+            $hrScope = function_exists('resolveManagerHierarchyScope')
+                ? resolveManagerHierarchyScope($db, $caller)
+                : ['is_manager' => true, 'caller_emp_id' => 0, 'team_ids' => []];
+        } else {
+            $userId = (int)($caller['user_id'] ?? $caller['id'] ?? 0);
+            $callerEmpId = !empty($caller['employee_id'])
+                ? (int)$caller['employee_id']
+                : (function_exists('getLoggedInEmployeeId') ? (int)getLoggedInEmployeeId($userId, $db) : 0);
+            $selfIds = $callerEmpId > 0 ? [$callerEmpId] : [];
+            if ($requestedEmployeeId !== null && $requestedEmployeeId !== '') {
+                if ($callerEmpId <= 0 || !is_numeric($requestedEmployeeId) || (int)$requestedEmployeeId !== $callerEmpId) {
+                    return [
+                        'ok' => false,
+                        'status' => 403,
+                        'message' => 'Unauthorized: You can only view your own leave report.',
+                    ];
+                }
+            }
+            return [
+                'ok' => true,
+                'restricted' => true,
+                'team_ids' => $selfIds,
+            ];
+        }
+
+        $callerEmpId = (int)($hrScope['caller_emp_id'] ?? 0);
+        $teamIds = array_values(array_map('intval', $hrScope['team_ids'] ?? []));
+
+        if ($requestedEmployeeId !== null && $requestedEmployeeId !== '') {
+            if ($callerEmpId <= 0 || !is_numeric($requestedEmployeeId) || !in_array((int)$requestedEmployeeId, $teamIds, true)) {
+                return [
+                    'ok' => false,
+                    'status' => 403,
+                    'message' => 'Unauthorized: Employee is outside your reporting hierarchy.',
+                ];
+            }
+        }
+
+        return [
+            'ok' => true,
+            'restricted' => true,
+            'team_ids' => $teamIds,
+        ];
+    }
+}
+
 Router::get('/api/reports/leave', function() {
-    Auth::authenticate();
+    $caller = Auth::user();
     $db = Database::getConnection();
     
     // Filters
@@ -115,6 +293,39 @@ Router::get('/api/reports/leave', function() {
     $departmentId = $_GET['department_id'] ?? null;
     $employeeId = $_GET['employee_id'] ?? null;
     $leaveTypeId = $_GET['leave_type_id'] ?? null;
+
+    $scope = resolveLeaveReportScope($db, $caller, $employeeId);
+    if (!$scope['ok']) {
+        http_response_code($scope['status']);
+        echo json_encode(['message' => $scope['message']]);
+        return;
+    }
+
+    if ($scope['restricted'] && empty($scope['team_ids'])) {
+        $perPage = min(100, max(1, (int)($_GET['per_page'] ?? 15)));
+        echo json_encode([
+            'data' => [],
+            'summary' => [
+                'total_requests' => 0,
+                'approved_requests' => 0,
+                'manager_approved_requests' => 0,
+                'approved_days' => 0,
+                'total_days_taken' => 0,
+                'pending_requests' => 0,
+                'rejected_requests' => 0,
+            ],
+            'meta' => [
+                'current_page' => 1,
+                'last_page' => 1,
+                'total' => 0,
+                'per_page' => $perPage,
+            ],
+            'current_page' => 1,
+            'last_page' => 1,
+            'total' => 0,
+        ]);
+        return;
+    }
     
     $query = "
         SELECT lr.*, 
@@ -129,6 +340,16 @@ Router::get('/api/reports/leave', function() {
     ";
     
     $params = [];
+
+    if ($scope['restricted']) {
+        $inPlaceholders = [];
+        foreach ($scope['team_ids'] as $idx => $tid) {
+            $key = 'team_id_' . $idx;
+            $inPlaceholders[] = ':' . $key;
+            $params[$key] = $tid;
+        }
+        $query .= " AND e.deleted_at IS NULL AND lr.employee_id IN (" . implode(',', $inPlaceholders) . ")";
+    }
     
     if ($fromDate) {
         $query .= " AND lr.from_date >= :from_date";
@@ -236,7 +457,7 @@ Router::get('/api/reports/leave', function() {
 
 // EXPORT ATTENDANCE REPORT
 Router::get('/api/reports/attendance/export', function() {
-    Auth::authenticate();
+    $caller = Auth::user();
     $db = Database::getConnection();
     
     // Filters (Same as above)
@@ -245,6 +466,22 @@ Router::get('/api/reports/attendance/export', function() {
     $status = $_GET['status'] ?? null;
     $departmentId = $_GET['department_id'] ?? null;
     $employeeId = $_GET['employee_id'] ?? null;
+
+    $scope = resolveAttendanceReportScope($db, $caller, $employeeId);
+    if (!$scope['ok']) {
+        http_response_code($scope['status']);
+        echo json_encode(['message' => $scope['message']]);
+        return;
+    }
+
+    if ($scope['restricted'] && empty($scope['team_ids'])) {
+        header('Content-Type: text/csv');
+        header('Content-Disposition: attachment; filename="attendance_report.csv"');
+        $output = fopen('php://output', 'w');
+        fputcsv($output, ['Date', 'Employee ID', 'Employee Name', 'Department', 'Check In', 'Check Out', 'Working Minutes', 'Overtime Minutes', 'Status', 'Remarks']);
+        fclose($output);
+        return;
+    }
     
     $query = "
         SELECT a.*, 
@@ -258,6 +495,15 @@ Router::get('/api/reports/attendance/export', function() {
     ";
     
     $params = [];
+    if ($scope['restricted']) {
+        $inPlaceholders = [];
+        foreach ($scope['team_ids'] as $idx => $tid) {
+            $key = 'team_id_' . $idx;
+            $inPlaceholders[] = ':' . $key;
+            $params[$key] = $tid;
+        }
+        $query .= " AND e.deleted_at IS NULL AND a.employee_id IN (" . implode(',', $inPlaceholders) . ")";
+    }
     if ($dateFrom) { $query .= " AND a.attendance_date >= :date_from"; $params['date_from'] = $dateFrom; }
     if ($dateTo) { $query .= " AND a.attendance_date <= :date_to"; $params['date_to'] = $dateTo; }
     if ($status) { $query .= " AND a.status = :status"; $params['status'] = $status; }
@@ -296,7 +542,7 @@ Router::get('/api/reports/attendance/export', function() {
 
 // EXPORT LEAVE REPORT
 Router::get('/api/reports/leave/export', function() {
-    Auth::authenticate();
+    $caller = Auth::user();
     $db = Database::getConnection();
     
     // Filters
@@ -306,6 +552,22 @@ Router::get('/api/reports/leave/export', function() {
     $departmentId = $_GET['department_id'] ?? null;
     $employeeId = $_GET['employee_id'] ?? null;
     $leaveTypeId = $_GET['leave_type_id'] ?? null;
+
+    $scope = resolveLeaveReportScope($db, $caller, $employeeId);
+    if (!$scope['ok']) {
+        http_response_code($scope['status']);
+        echo json_encode(['message' => $scope['message']]);
+        return;
+    }
+
+    if ($scope['restricted'] && empty($scope['team_ids'])) {
+        header('Content-Type: text/csv');
+        header('Content-Disposition: attachment; filename="leave_report.csv"');
+        $output = fopen('php://output', 'w');
+        fputcsv($output, ['Request ID', 'Employee ID', 'Employee Name', 'Department', 'Leave Type', 'From Date', 'To Date', 'Days', 'Status', 'Reason']);
+        fclose($output);
+        return;
+    }
     
     $query = "
         SELECT lr.*, 
@@ -320,6 +582,15 @@ Router::get('/api/reports/leave/export', function() {
     ";
     
     $params = [];
+    if ($scope['restricted']) {
+        $inPlaceholders = [];
+        foreach ($scope['team_ids'] as $idx => $tid) {
+            $key = 'team_id_' . $idx;
+            $inPlaceholders[] = ':' . $key;
+            $params[$key] = $tid;
+        }
+        $query .= " AND e.deleted_at IS NULL AND lr.employee_id IN (" . implode(',', $inPlaceholders) . ")";
+    }
     if ($fromDate) { $query .= " AND lr.from_date >= :from_date"; $params['from_date'] = $fromDate; }
     if ($toDate) { $query .= " AND lr.to_date <= :to_date"; $params['to_date'] = $toDate; }
     if ($status) { $query .= " AND lr.status = :status"; $params['status'] = $status; }
@@ -361,8 +632,10 @@ Router::get('/api/reports/leave/export', function() {
 // ==========================================
 
 Router::get('/api/reports/recruitment/applications', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
+        return;
+    }
     
     // Total applicants per job
     $stmt = $db->query("
@@ -376,8 +649,10 @@ Router::get('/api/reports/recruitment/applications', function() {
 });
 
 Router::get('/api/reports/recruitment/shortlisted', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
+        return;
+    }
     
     // Shortlisted per job
     $stmt = $db->query("
@@ -391,8 +666,10 @@ Router::get('/api/reports/recruitment/shortlisted', function() {
 });
 
 Router::get('/api/reports/recruitment/interviews', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
+        return;
+    }
     
     $stmt = $db->query("
         SELECT j.title as label, COUNT(i.id) as value
@@ -406,8 +683,10 @@ Router::get('/api/reports/recruitment/interviews', function() {
 });
 
 Router::get('/api/reports/recruitment/selected', function() {
-    Auth::authenticate();
     $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
+        return;
+    }
     
     $stmt = $db->query("
         SELECT j.title as label, COUNT(c.id) as value
@@ -420,7 +699,10 @@ Router::get('/api/reports/recruitment/selected', function() {
 });
 
 Router::get('/api/reports/recruitment/time-to-hire', function() {
-    Auth::authenticate();
+    $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
+        return;
+    }
     echo json_encode(['data' => [
         ['label' => 'Software Engineer', 'value' => 25],
         ['label' => 'Marketing Manager', 'value' => 15],
@@ -428,7 +710,10 @@ Router::get('/api/reports/recruitment/time-to-hire', function() {
 });
 
 Router::get('/api/reports/recruitment/hiring-cost', function() {
-    Auth::authenticate();
+    $db = Database::getConnection();
+    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
+        return;
+    }
     echo json_encode(['data' => [
         ['label' => 'Software Engineer', 'value' => 2500],
         ['label' => 'Marketing Manager', 'value' => 1500],

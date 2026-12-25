@@ -90,7 +90,51 @@ Router::get('/api/attendance/today', function() {
 
 
 
-    // Calculate organization-wide attendance stats for today
+    // Calculate attendance stats for today (scoped for HR Admin / HR Executive, organization-wide for Super Admin / others)
+    $hrScope = function_exists('resolveHrAdminHierarchyScope')
+        ? resolveHrAdminHierarchyScope($db, $user)
+        : null;
+    if ($hrScope !== null && function_exists('calculateScopedAttendanceSummary')) {
+        $summary = calculateScopedAttendanceSummary($db, $hrScope['team_ids']);
+        echo json_encode([
+            'today_attendance' => $attendance ?: null,
+            'stats' => $summary['stats'],
+        ]);
+        return;
+    }
+
+    $hrExecScope = function_exists('resolveHrExecutiveHierarchyScope')
+        ? resolveHrExecutiveHierarchyScope($db, $user)
+        : null;
+    if ($hrExecScope !== null && function_exists('calculateScopedAttendanceSummary')) {
+        $summary = calculateScopedAttendanceSummary($db, $hrExecScope['team_ids']);
+        echo json_encode([
+            'today_attendance' => $attendance ?: null,
+            'stats' => $summary['stats'],
+        ]);
+        return;
+    }
+
+    $mgrScope = function_exists('resolveManagerHierarchyScope')
+        ? resolveManagerHierarchyScope($db, $user)
+        : null;
+    if ($mgrScope !== null && function_exists('calculateScopedAttendanceSummary')) {
+        $summary = calculateScopedAttendanceSummary($db, $mgrScope['team_ids']);
+        echo json_encode([
+            'today_attendance' => $attendance ?: null,
+            'stats' => $summary['stats'],
+        ]);
+        return;
+    }
+
+    if (function_exists('calculateOrganizationAttendanceSummary')) {
+        $summary = calculateOrganizationAttendanceSummary($db);
+        echo json_encode([
+            'today_attendance' => $attendance ?: null,
+            'stats' => $summary['stats'],
+        ]);
+        return;
+    }
 
     $today = date('Y-m-d');
 
@@ -466,16 +510,21 @@ Router::get('/api/attendance/team-employees', function() {
 
     $user_role = $user['role'] ?? '';
     $userRoles = $user['roles'] ?? [];
-    $user_employee_id = $user['employee_id'] ?? null;
+    $user_employee_id = !empty($user['employee_id'])
+        ? (int)$user['employee_id']
+        : (function_exists('getLoggedInEmployeeId') ? (int)getLoggedInEmployeeId((int)($user['user_id'] ?? $user['id'] ?? 0), $db) : 0);
 
-    $is_admin = in_array($user_role, ['Super Admin', 'HR Admin', 'HR Executive'], true)
-        || in_array('Super Admin', $userRoles, true)
+    $is_admin = $user_role === 'Super Admin'
+        || in_array('Super Admin', $userRoles, true);
+
+    $is_hierarchy_scoped = !$is_admin && (
+        in_array($user_role, ['HR Admin', 'HR Executive', 'Manager'], true)
         || in_array('HR Admin', $userRoles, true)
-        || in_array('HR Executive', $userRoles, true);
+        || in_array('HR Executive', $userRoles, true)
+        || in_array('Manager', $userRoles, true)
+    );
 
-    $is_manager = ($user_role === 'Manager' || in_array('Manager', $userRoles, true));
-
-    if (!$is_admin && !$is_manager) {
+    if (!$is_admin && !$is_hierarchy_scoped) {
         http_response_code(403);
         echo json_encode(['message' => 'Unauthorized: You do not have permission to view team employees.']);
         return;
@@ -521,15 +570,20 @@ Router::get('/api/attendance', function() {
     $db = Database::getConnection();
 
     $user_role = $user['role'] ?? '';
-    $user_employee_id = $user['employee_id'] ?? null;
     $userRoles = $user['roles'] ?? [];
+    $user_employee_id = !empty($user['employee_id'])
+        ? (int)$user['employee_id']
+        : (function_exists('getLoggedInEmployeeId') ? (int)getLoggedInEmployeeId((int)($user['user_id'] ?? $user['id'] ?? 0), $db) : 0);
 
-    $is_admin = in_array($user_role, ['Super Admin', 'HR Admin', 'HR Executive'], true)
-        || in_array('Super Admin', $userRoles, true)
+    $is_admin = $user_role === 'Super Admin'
+        || in_array('Super Admin', $userRoles, true);
+
+    $is_hierarchy_scoped = !$is_admin && (
+        in_array($user_role, ['HR Admin', 'HR Executive', 'Manager'], true)
         || in_array('HR Admin', $userRoles, true)
-        || in_array('HR Executive', $userRoles, true);
-
-    $is_manager = ($user_role === 'Manager' || in_array('Manager', $userRoles, true));
+        || in_array('HR Executive', $userRoles, true)
+        || in_array('Manager', $userRoles, true)
+    );
 
     $scope = $_GET['scope'] ?? null;
     $employee_id_filter = $_GET['employee_id'] ?? null;
@@ -554,8 +608,13 @@ Router::get('/api/attendance', function() {
             $where .= " AND a.employee_id = ?";
             $params[] = (int)$employee_id_filter;
         }
-    } elseif ($is_manager) {
+    } elseif ($is_hierarchy_scoped) {
         if (empty($user_employee_id)) {
+            if (!empty($employee_id_filter) && is_numeric($employee_id_filter)) {
+                http_response_code(403);
+                echo json_encode(['message' => 'Unauthorized: Employee is outside your reporting hierarchy.']);
+                return;
+            }
             echo json_encode(['data' => [], 'current_page' => 1, 'last_page' => 1, 'total' => 0]);
             return;
         }
@@ -908,11 +967,11 @@ Router::post('/api/employees/{id}/assign-shift', function($id) {
     $user = Auth::user();
 
     $userRoles = $user['roles'] ?? [];
-    $isAuthorizedAdmin = in_array($user['role'] ?? '', ['Super Admin', 'HR Admin', 'HR Executive'], true)
-        || in_array('Super Admin', $userRoles, true)
-        || in_array('HR Admin', $userRoles, true)
-        || in_array('HR Executive', $userRoles, true);
-    if (!$isAuthorizedAdmin) {
+    $isUnrestrictedAdmin = ($user['role'] ?? '') === 'Super Admin'
+        || in_array('Super Admin', $userRoles, true);
+    $isHrAdmin = ($user['role'] ?? '') === 'HR Admin' || in_array('HR Admin', $userRoles, true);
+    $isHrExec = ($user['role'] ?? '') === 'HR Executive' || in_array('HR Executive', $userRoles, true);
+    if (!$isUnrestrictedAdmin && !$isHrAdmin && !$isHrExec) {
 
         http_response_code(403);
 
@@ -925,6 +984,22 @@ Router::post('/api/employees/{id}/assign-shift', function($id) {
     global $input;
 
     $db = Database::getConnection();
+
+    if (!$isUnrestrictedAdmin && $isHrAdmin && function_exists('authorizeHrAdminTargetEmployee')) {
+        $authCheck = authorizeHrAdminTargetEmployee($db, $user, is_numeric($id) ? (int)$id : 0, false);
+        if (!$authCheck['ok']) {
+            http_response_code($authCheck['status']);
+            echo json_encode(['message' => $authCheck['message']]);
+            return;
+        }
+    } elseif (!$isUnrestrictedAdmin && !$isHrAdmin && $isHrExec && function_exists('authorizeHrExecutiveTargetEmployee')) {
+        $authCheck = authorizeHrExecutiveTargetEmployee($db, $user, is_numeric($id) ? (int)$id : 0, false);
+        if (!$authCheck['ok']) {
+            http_response_code($authCheck['status']);
+            echo json_encode(['message' => $authCheck['message']]);
+            return;
+        }
+    }
 
 
 
@@ -979,10 +1054,8 @@ Router::get('/api/employees/{id}/shift-rotations', function($id) {
     $user_emp_id = $user['employee_id'];
 
     $userRoles = $user['roles'] ?? [];
-    $is_admin = in_array($user_role, ['Super Admin', 'HR Admin', 'HR Executive'], true)
-        || in_array('Super Admin', $userRoles, true)
-        || in_array('HR Admin', $userRoles, true)
-        || in_array('HR Executive', $userRoles, true);
+    $is_admin = $user_role === 'Super Admin'
+        || in_array('Super Admin', $userRoles, true);
 
     $is_self = (!empty($user_emp_id) && (int)$id === (int)$user_emp_id);
 
@@ -1040,11 +1113,11 @@ Router::post('/api/employees/{id}/shift-rotations', function($id) {
     $user = Auth::user();
 
     $userRoles = $user['roles'] ?? [];
-    $isAuthorizedAdmin = in_array($user['role'] ?? '', ['Super Admin', 'HR Admin', 'HR Executive'], true)
-        || in_array('Super Admin', $userRoles, true)
-        || in_array('HR Admin', $userRoles, true)
-        || in_array('HR Executive', $userRoles, true);
-    if (!$isAuthorizedAdmin) {
+    $isUnrestrictedAdmin = ($user['role'] ?? '') === 'Super Admin'
+        || in_array('Super Admin', $userRoles, true);
+    $isHrAdmin = ($user['role'] ?? '') === 'HR Admin' || in_array('HR Admin', $userRoles, true);
+    $isHrExec = ($user['role'] ?? '') === 'HR Executive' || in_array('HR Executive', $userRoles, true);
+    if (!$isUnrestrictedAdmin && !$isHrAdmin && !$isHrExec) {
 
         http_response_code(403);
 
@@ -1057,6 +1130,22 @@ Router::post('/api/employees/{id}/shift-rotations', function($id) {
     global $input;
 
     $db = Database::getConnection();
+
+    if (!$isUnrestrictedAdmin && $isHrAdmin && function_exists('authorizeHrAdminTargetEmployee')) {
+        $authCheck = authorizeHrAdminTargetEmployee($db, $user, is_numeric($id) ? (int)$id : 0, false);
+        if (!$authCheck['ok']) {
+            http_response_code($authCheck['status']);
+            echo json_encode(['message' => $authCheck['message']]);
+            return;
+        }
+    } elseif (!$isUnrestrictedAdmin && !$isHrAdmin && $isHrExec && function_exists('authorizeHrExecutiveTargetEmployee')) {
+        $authCheck = authorizeHrExecutiveTargetEmployee($db, $user, is_numeric($id) ? (int)$id : 0, false);
+        if (!$authCheck['ok']) {
+            http_response_code($authCheck['status']);
+            echo json_encode(['message' => $authCheck['message']]);
+            return;
+        }
+    }
 
     try {
 
@@ -1122,6 +1211,28 @@ Router::delete('/api/shift-rotations/{id}', function($id) {
     }
 
     $db = Database::getConnection();
+
+    $hrExecScope = function_exists('resolveHrExecutiveHierarchyScope')
+        ? resolveHrExecutiveHierarchyScope($db, $user)
+        : null;
+    if ($hrExecScope !== null) {
+        $rotStmt = $db->prepare("SELECT employee_id FROM employee_shift_rotations WHERE id = :id LIMIT 1");
+        $rotStmt->execute(['id' => $id]);
+        $rot = $rotStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$rot) {
+            http_response_code(404);
+            echo json_encode(['message' => 'Rotation not found']);
+            return;
+        }
+        if (function_exists('authorizeHrExecutiveTargetEmployee')) {
+            $authCheck = authorizeHrExecutiveTargetEmployee($db, $user, (int)$rot['employee_id'], false);
+            if (!$authCheck['ok']) {
+                http_response_code($authCheck['status']);
+                echo json_encode(['message' => $authCheck['message']]);
+                return;
+            }
+        }
+    }
 
     $stmt = $db->prepare("DELETE FROM employee_shift_rotations WHERE id = :id");
 

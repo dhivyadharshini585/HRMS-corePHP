@@ -45,9 +45,12 @@ const samplePdfBytes = new Uint8Array([
 const OnboardingDetails = () => {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { user, hasRole, hasPermission } = useAuthContext();
+  const { hasRole, hasPermission } = useAuthContext();
   const notify = useNotification();
-  const canVerify = !user || hasRole('HR Admin') || hasRole('Super Admin') || hasPermission('recruitment.onboarding.verify');
+  const canCreateEmployee = hasRole('Super Admin') || hasRole('HR Admin') || hasRole('HR Executive') || hasPermission('recruitment.onboarding.create');
+  const canUpdateOnboarding = hasRole('Super Admin') || hasRole('HR Admin') || hasRole('HR Executive') || hasPermission('recruitment.onboarding.update');
+  const canVerify = hasRole('Super Admin') || hasRole('HR Admin') || hasRole('HR Executive') || hasPermission('recruitment.onboarding.verify');
+  const canComplete = hasRole('Super Admin') || hasRole('HR Admin') || hasPermission('recruitment.onboarding.complete');
 
   const [onboarding, setOnboarding] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -237,13 +240,15 @@ const OnboardingDetails = () => {
         
         {onboarding.status !== 'Completed' && onboarding.status !== 'Cancelled' && (
           <div style={{ display: 'flex', gap: '10px' }}>
-            <button className="btn btn-secondary" onClick={handleCancel}>Cancel Process</button>
+            {canUpdateOnboarding && (
+              <button className="btn btn-secondary" onClick={handleCancel}>Cancel Process</button>
+            )}
             
-            {!onboarding.employee_id && (
+            {!onboarding.employee_id && canCreateEmployee && (
                <button className="btn btn-primary" onClick={handleCreateEmployee}>Create Employee</button>
             )}
 
-            {onboarding.employee_id && (
+            {onboarding.employee_id && canComplete && (
                <button className="btn btn-primary" onClick={handleComplete}>Complete Onboarding</button>
             )}
           </div>
@@ -341,7 +346,7 @@ const OnboardingDetails = () => {
                  <td className="font-medium">IT Account Creation</td>
                  <td>{getStatusBadge(onboarding.it_account_status)}</td>
                  <td>
-                   {onboarding.status !== 'Completed' && (
+                   {onboarding.status !== 'Completed' && onboarding.status !== 'Cancelled' && canUpdateOnboarding && (
                      <div className="action-buttons">
                        <button className="btn btn-sm btn-secondary" onClick={() => handleUpdateSetup('IT', 'Pending')}>Pending</button>
                        <button className="btn btn-sm btn-secondary" onClick={() => handleUpdateSetup('IT', 'Not Applicable')}>N/A</button>
@@ -354,7 +359,7 @@ const OnboardingDetails = () => {
                  <td className="font-medium">Laptop Allocation</td>
                  <td>{getStatusBadge(onboarding.laptop_allocation_status)}</td>
                  <td>
-                   {onboarding.status !== 'Completed' && (
+                   {onboarding.status !== 'Completed' && onboarding.status !== 'Cancelled' && canUpdateOnboarding && (
                      <div className="action-buttons">
                        <button className="btn btn-sm btn-secondary" onClick={() => handleUpdateSetup('Laptop', 'Pending')}>Pending</button>
                        <button className="btn btn-sm btn-secondary" onClick={() => handleUpdateSetup('Laptop', 'Not Applicable')}>N/A</button>
@@ -398,14 +403,14 @@ const OnboardingDetails = () => {
                    </td>
                    <td><span className="text-sm text-gray-600">{item.remarks || '-'}</span></td>
                    <td>
-                     {onboarding.status !== 'Completed' && (
+                     {onboarding.status !== 'Completed' && onboarding.status !== 'Cancelled' && (
                        <div className="action-buttons">
-                         {(item.status === 'Pending' || item.status === 'Rejected') && (
+                         {(item.status === 'Pending' || item.status === 'Rejected') && canUpdateOnboarding && (
                             <button className="btn btn-sm btn-secondary" onClick={() => setSubmitModal({ open: true, itemId: item.id, file: null })}>
                               Upload
                             </button>
                          )}
-                         {item.status === 'Submitted' && (
+                         {item.status === 'Submitted' && canVerify && (
                             <>
                               <button className="btn btn-sm btn-primary" onClick={() => handleVerify(item.id)}>Verify</button>
                               <button className="btn btn-sm btn-secondary" onClick={() => setRejectModal({ open: true, itemId: item.id, remarks: '' })}>Reject</button>

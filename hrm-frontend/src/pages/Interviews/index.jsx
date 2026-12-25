@@ -101,8 +101,9 @@ const Interviews = () => {
   const canViewFeedback = (interview) => {
     if (!interview) return false;
     if (user?.roles?.some(r => ['Super Admin', 'HR Admin', 'HR Executive'].includes(r))) return true;
-    if (user?.roles?.includes('Manager')) {
-      const userEmpId = user.employee?.id;
+    const hasViewPerm = user?.permissions?.includes('recruitment.interview_feedback.view') || user?.roles?.includes('Manager');
+    if (hasViewPerm) {
+      const userEmpId = user?.employee?.id ?? user?.employee_id;
       if (!userEmpId) return false;
       return Number(interview.interviewer_employee_id) === Number(userEmpId) ||
              Number(interview.interviewer?.manager_id) === Number(userEmpId);
@@ -113,9 +114,10 @@ const Interviews = () => {
   const canSubmitFeedback = (interview) => {
     if (!interview || interview.status !== 'Completed' || interview.feedback) return false;
     if (user?.roles?.some(r => ['Super Admin', 'HR Admin', 'HR Executive'].includes(r))) return true;
-    if (user?.roles?.includes('Manager')) {
-      const userEmpId = user.employee?.id;
-      return userEmpId && Number(interview.interviewer_employee_id) === Number(userEmpId);
+    const hasCreatePerm = user?.permissions?.includes('recruitment.interview_feedback.create') || user?.roles?.includes('Manager');
+    if (hasCreatePerm) {
+      const userEmpId = user?.employee?.id ?? user?.employee_id;
+      return Boolean(userEmpId) && Number(interview.interviewer_employee_id) === Number(userEmpId);
     }
     return false;
   };
@@ -123,36 +125,38 @@ const Interviews = () => {
   const canEditFeedback = (interview) => {
     if (!interview || !interview.feedback) return false;
     if (user?.roles?.some(r => ['Super Admin', 'HR Admin', 'HR Executive'].includes(r))) return true;
-    if (user?.roles?.includes('Manager')) {
-      const userEmpId = user.employee?.id;
-      return userEmpId && Number(interview.interviewer_employee_id) === Number(userEmpId);
+    const hasUpdatePerm = user?.permissions?.includes('recruitment.interview_feedback.update') || user?.roles?.includes('Manager');
+    if (hasUpdatePerm) {
+      const userEmpId = user?.employee?.id ?? user?.employee_id;
+      return Boolean(userEmpId) && Number(interview.interviewer_employee_id) === Number(userEmpId);
     }
     return false;
   };
 
   const canDeleteFeedback = (interview) => {
     if (!interview || !interview.feedback) return false;
-    return user?.roles?.some(r => ['Super Admin', 'HR Admin'].includes(r));
+    return user?.roles?.some(r => ['Super Admin', 'HR Admin'].includes(r)) ||
+           user?.permissions?.includes('recruitment.interview_feedback.delete');
   };
 
   // Load candidates, job openings, and interviewers for dropdowns
   useEffect(() => {
     const loadDropdownData = async () => {
-      try {
-        const [candRes, jobsRes, empRes] = await Promise.all([
-          candidateService.getCandidates({ per_page: 100 }),
-          jobOpeningService.getJobOpenings({ per_page: 100 }),
-          employeeService.getEmployees({ per_page: 100, employment_status: 'Active' }),
-        ]);
-        setCandidates(candRes.data || []);
-        setJobOpenings(jobsRes.data || []);
-        setEmployees(empRes.data || []);
-      } catch (err) {
-        console.error('Error fetching interview dropdown options', err);
-      }
+      const canLoadCandidates = canCreate || canUpdate || user?.permissions?.includes('recruitment.candidates.view');
+      const canLoadJobs = canCreate || canUpdate || user?.permissions?.includes('recruitment.jobs.view');
+
+      const [candResult, jobsResult, empResult] = await Promise.allSettled([
+        canLoadCandidates ? candidateService.getCandidates({ per_page: 100 }) : Promise.resolve({ data: [] }),
+        canLoadJobs ? jobOpeningService.getJobOpenings({ per_page: 100 }) : Promise.resolve({ data: [] }),
+        employeeService.getEmployees({ per_page: 100, employment_status: 'Active' }),
+      ]);
+
+      if (candResult.status === 'fulfilled') setCandidates(candResult.value?.data || []);
+      if (jobsResult.status === 'fulfilled') setJobOpenings(jobsResult.value?.data || []);
+      if (empResult.status === 'fulfilled') setEmployees(empResult.value?.data || []);
     };
     loadDropdownData();
-  }, []);
+  }, [canCreate, canUpdate, user]);
 
   // Fetch Interviews list
   const fetchInterviews = useCallback(async (page = 1) => {
@@ -745,25 +749,25 @@ const Interviews = () => {
                     <td style={{ padding: '0.75rem 1rem', textAlign: 'center' }}>
                       {interview.status === 'Completed' ? (
                         interview.feedback ? (
-                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.2rem' }}>
-                            <span
-                              style={{
-                                background: getRecommendationColor(interview.feedback.recommendation).bg,
-                                color: getRecommendationColor(interview.feedback.recommendation).text,
-                                border: `1px solid ${getRecommendationColor(interview.feedback.recommendation).border}`,
-                                fontWeight: 600,
-                                fontSize: '0.72rem',
-                                padding: '0.15rem 0.5rem',
-                                borderRadius: '9999px',
-                                display: 'inline-block',
-                              }}
-                            >
-                              {interview.feedback.recommendation}
-                            </span>
-                            <div style={{ fontSize: '0.75rem', color: '#475569' }}>
-                              Rating: <strong>{interview.feedback.overall_rating}/5</strong>
-                            </div>
-                            {canViewFeedback(interview) && (
+                          canViewFeedback(interview) ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.2rem' }}>
+                              <span
+                                style={{
+                                  background: getRecommendationColor(interview.feedback.recommendation).bg,
+                                  color: getRecommendationColor(interview.feedback.recommendation).text,
+                                  border: `1px solid ${getRecommendationColor(interview.feedback.recommendation).border}`,
+                                  fontWeight: 600,
+                                  fontSize: '0.72rem',
+                                  padding: '0.15rem 0.5rem',
+                                  borderRadius: '9999px',
+                                  display: 'inline-block',
+                                }}
+                              >
+                                {interview.feedback.recommendation}
+                              </span>
+                              <div style={{ fontSize: '0.75rem', color: '#475569' }}>
+                                Rating: <strong>{interview.feedback.overall_rating}/5</strong>
+                              </div>
                               <button
                                 className="btn btn-secondary btn-sm"
                                 onClick={() => handleOpenViewFeedback(interview)}
@@ -772,8 +776,10 @@ const Interviews = () => {
                               >
                                 View Feedback
                               </button>
-                            )}
-                          </div>
+                            </div>
+                          ) : (
+                            <span style={{ fontSize: '0.75rem', color: '#64748b' }}>Submitted</span>
+                          )
                         ) : (
                           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.25rem' }}>
                             <span style={{ fontSize: '0.75rem', color: '#d97706', fontWeight: 500 }}>
@@ -1194,7 +1200,7 @@ const Interviews = () => {
             )}
 
             {/* Feedback Section inside Interview Details */}
-            {viewingInterview.feedback && (
+            {viewingInterview.feedback && canViewFeedback(viewingInterview) && (
               <div style={{ marginTop: '1rem', borderTop: '1px solid #e2e8f0', paddingTop: '1rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
                   <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, color: '#0f172a' }}>

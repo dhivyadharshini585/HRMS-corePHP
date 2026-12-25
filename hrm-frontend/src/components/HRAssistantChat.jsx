@@ -34,7 +34,7 @@ const HRAssistantChat = () => {
       const answer = response.answer || response.message || "I am currently unable to process your request. Please try again.";
       setMessages(prev => [...prev, { role: 'assistant', content: answer }]);
     } catch (error) {
-      const errMsg = error.response?.data?.answer || error.response?.data?.message || 'I am currently unable to answer that question. Please try asking in a different way.';
+      const errMsg = error.response?.data?.answer || error.response?.data?.message || error.response?.data?.error || 'I am currently unable to answer that question. Please try asking in a different way.';
       setMessages(prev => [...prev, { role: 'assistant', content: errMsg }]);
     } finally {
       setIsLoading(false);

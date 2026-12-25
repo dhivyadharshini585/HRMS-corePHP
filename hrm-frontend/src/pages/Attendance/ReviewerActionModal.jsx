@@ -68,8 +68,8 @@ export default function ReviewerActionModal({ isOpen, onClose, onSuccess, action
         if (approvedCheckOut) {
           payload.approved_check_out = approvedCheckOut.replace('T', ' ') + ':00';
         }
-        await attendanceService.approveAttendanceCorrection(correction.id, payload);
-        onSuccess('Attendance correction approved successfully.');
+        const res = await attendanceService.approveAttendanceCorrection(correction.id, payload);
+        onSuccess(res?.message || 'Attendance correction approved successfully.');
       } else if (actionType === 'reject') {
         await attendanceService.rejectAttendanceCorrection(correction.id, remarks.trim());
         onSuccess('Attendance correction rejected.');

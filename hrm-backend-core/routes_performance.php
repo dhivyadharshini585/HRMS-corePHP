@@ -1,5 +1,72 @@
 <?php
 
+if (!function_exists('resolvePerformanceScope')) {
+    function resolvePerformanceScope(PDO $db, array $user): array {
+        $roles = $user['roles'] ?? [];
+        if (!empty($user['role']) && !in_array($user['role'], $roles, true)) {
+            $roles[] = $user['role'];
+        }
+        $userId = (int)($user['user_id'] ?? $user['id'] ?? 0);
+        $callerEmpId = !empty($user['employee_id'])
+            ? (int)$user['employee_id']
+            : (function_exists('getLoggedInEmployeeId') ? (int)getLoggedInEmployeeId($userId, $db) : 0);
+
+        if (in_array('Super Admin', $roles, true)) {
+            return ['type' => 'all', 'can_manage_cycles' => true, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => []];
+        }
+
+        if (in_array('HR Admin', $roles, true)) {
+            $hrScope = function_exists('resolveHrAdminHierarchyScope')
+                ? resolveHrAdminHierarchyScope($db, $user)
+                : ['caller_emp_id' => 0, 'team_ids' => []];
+            $hrEmpId = (int)($hrScope['caller_emp_id'] ?? 0);
+            $teamIds = array_values(array_map('intval', $hrScope['team_ids'] ?? []));
+            $allowedIds = $hrEmpId > 0 ? array_values(array_unique(array_merge([$hrEmpId], $teamIds))) : [];
+            return ['type' => 'hr_admin', 'can_manage_cycles' => true, 'caller_emp_id' => $hrEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        if (in_array('HR Executive', $roles, true)) {
+            $hrExecScope = function_exists('resolveHrExecutiveHierarchyScope')
+                ? resolveHrExecutiveHierarchyScope($db, $user)
+                : ['caller_emp_id' => 0, 'team_ids' => []];
+            $hreEmpId = (int)($hrExecScope['caller_emp_id'] ?? 0);
+            $teamIds = array_values(array_map('intval', $hrExecScope['team_ids'] ?? []));
+            $allowedIds = $hreEmpId > 0 ? array_values(array_unique(array_merge([$hreEmpId], $teamIds))) : [];
+            return ['type' => 'hr_executive', 'can_manage_cycles' => true, 'caller_emp_id' => $hreEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        if (in_array('Manager', $roles, true) && $callerEmpId > 0) {
+            $desc = function_exists('getEmployeeDescendantIds')
+                ? array_map('intval', getEmployeeDescendantIds($db, $callerEmpId))
+                : [];
+            $allowedIds = array_values(array_unique(array_merge([$callerEmpId], $desc)));
+            return ['type' => 'manager', 'can_manage_cycles' => false, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        return ['type' => 'self', 'can_manage_cycles' => false, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => $callerEmpId > 0 ? [$callerEmpId] : []];
+    }
+}
+
+if (!function_exists('authorizePerformanceEmployeeTarget')) {
+    function authorizePerformanceEmployeeTarget(PDO $db, array $user, array $scope, int $targetEmpId): bool {
+        if ($scope['type'] === 'all') {
+            return true;
+        }
+        if ($targetEmpId <= 0) {
+            return false;
+        }
+        if ($scope['type'] === 'hr_admin') {
+            $auth = authorizeHrAdminTargetEmployee($db, $user, $targetEmpId, true);
+            return !empty($auth['ok']);
+        }
+        if ($scope['type'] === 'hr_executive') {
+            $auth = authorizeHrExecutiveTargetEmployee($db, $user, $targetEmpId, true);
+            return !empty($auth['ok']);
+        }
+        return in_array($targetEmpId, $scope['allowed_emp_ids'], true);
+    }
+}
+
 // ==========================================
 // PERFORMANCE CYCLES
 // ==========================================
@@ -12,9 +79,15 @@ Router::get('/api/performance-cycles', function() {
 });
 
 Router::post('/api/performance-cycles', function() {
-    Auth::authenticate();
-    global $input;
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+    if (empty($scope['can_manage_cycles'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can manage performance cycles.']);
+        return;
+    }
+    global $input;
     
     $stmt = $db->prepare("INSERT INTO performance_cycles (name, start_date, end_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())");
     $stmt->execute([
@@ -43,9 +116,15 @@ Router::get('/api/performance-cycles/{id}', function($id) {
 });
 
 Router::put('/api/performance-cycles/{id}', function($id) {
-    Auth::authenticate();
-    global $input;
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+    if (empty($scope['can_manage_cycles'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can manage performance cycles.']);
+        return;
+    }
+    global $input;
     
     $stmt = $db->prepare("UPDATE performance_cycles SET name = ?, start_date = ?, end_date = ?, status = ?, updated_at = NOW() WHERE id = ?");
     $stmt->execute([
@@ -60,8 +139,14 @@ Router::put('/api/performance-cycles/{id}', function($id) {
 });
 
 Router::delete('/api/performance-cycles/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+    if (empty($scope['can_manage_cycles'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can manage performance cycles.']);
+        return;
+    }
     $stmt = $db->prepare("DELETE FROM performance_cycles WHERE id = ?");
     $stmt->execute([$id]);
     echo json_encode(['message' => 'Performance cycle deleted']);
@@ -72,19 +157,33 @@ Router::delete('/api/performance-cycles/{id}', function($id) {
 // ==========================================
 
 Router::get('/api/performance-goals', function() {
-    $userId = Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+
+    $whereSql = '';
+    $params = [];
+    if ($scope['type'] !== 'all') {
+        if (empty($scope['allowed_emp_ids'])) {
+            echo json_encode([]);
+            return;
+        }
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $whereSql = "WHERE g.employee_id IN ($placeholders)";
+        $params = $scope['allowed_emp_ids'];
+    }
     
-    // For now returning all, or we could filter by employee if not admin
-    $stmt = $db->query("
+    $stmt = $db->prepare("
         SELECT g.*, 
                e.first_name, e.last_name, e.employee_code,
                c.name as cycle_name
         FROM performance_goals g
         JOIN employees e ON g.employee_id = e.id
         JOIN performance_cycles c ON g.cycle_id = c.id
+        $whereSql
         ORDER BY g.created_at DESC
     ");
+    $stmt->execute($params);
     $goals = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
     // Nest the relationships to match Laravel API
@@ -105,9 +204,16 @@ Router::get('/api/performance-goals', function() {
 });
 
 Router::post('/api/performance-goals', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     global $input;
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+    $targetEmpId = (int)($input['employee_id'] ?? 0);
+    if (!authorizePerformanceEmployeeTarget($db, $user, $scope, $targetEmpId)) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Employee is outside your authorized scope.']);
+        return;
+    }
     
     $stmt = $db->prepare("INSERT INTO performance_goals (employee_id, cycle_id, goal, target, deadline, progress, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW())");
     $stmt->execute([
@@ -124,8 +230,9 @@ Router::post('/api/performance-goals', function() {
 });
 
 Router::get('/api/performance-goals/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
     $stmt = $db->prepare("
         SELECT g.*, 
                e.first_name, e.last_name, e.employee_code,
@@ -141,6 +248,11 @@ Router::get('/api/performance-goals/{id}', function($id) {
     if (!$g) {
         http_response_code(404);
         echo json_encode(['message' => 'Not found']);
+        return;
+    }
+    if (!authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$g['employee_id'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Goal is outside your authorized scope.']);
         return;
     }
     
@@ -159,9 +271,10 @@ Router::get('/api/performance-goals/{id}', function($id) {
 });
 
 Router::put('/api/performance-goals/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     global $input;
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
     
     // Fetch existing
     $stmt = $db->prepare("SELECT * FROM performance_goals WHERE id = ?");
@@ -170,6 +283,16 @@ Router::put('/api/performance-goals/{id}', function($id) {
     if (!$existing) {
         http_response_code(404);
         echo json_encode(['message' => 'Not found']);
+        return;
+    }
+    if (!authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$existing['employee_id'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Goal is outside your authorized scope.']);
+        return;
+    }
+    if (isset($input['employee_id']) && !authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$input['employee_id'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Target employee is outside your authorized scope.']);
         return;
     }
     
@@ -198,8 +321,22 @@ Router::put('/api/performance-goals/{id}', function($id) {
 });
 
 Router::delete('/api/performance-goals/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+    $existStmt = $db->prepare("SELECT id, employee_id FROM performance_goals WHERE id = ?");
+    $existStmt->execute([$id]);
+    $existing = $existStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$existing) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Not found']);
+        return;
+    }
+    if (!authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$existing['employee_id'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Goal is outside your authorized scope.']);
+        return;
+    }
     $stmt = $db->prepare("DELETE FROM performance_goals WHERE id = ?");
     $stmt->execute([$id]);
     echo json_encode(['message' => 'Goal deleted']);
@@ -210,10 +347,27 @@ Router::delete('/api/performance-goals/{id}', function($id) {
 // ==========================================
 
 Router::get('/api/performance-reviews', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+
+    $whereSql = '';
+    $params = [];
+    if (in_array($scope['type'], ['hr_admin', 'hr_executive', 'self'], true)) {
+        if (empty($scope['allowed_emp_ids'])) {
+            echo json_encode([]);
+            return;
+        }
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $whereSql = "WHERE r.employee_id IN ($placeholders)";
+        $params = $scope['allowed_emp_ids'];
+    } elseif ($scope['type'] === 'manager') {
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $whereSql = "WHERE (r.employee_id IN ($placeholders) OR r.reviewer_id = ?)";
+        $params = array_merge($scope['allowed_emp_ids'], [$scope['caller_emp_id']]);
+    }
     
-    $stmt = $db->query("
+    $stmt = $db->prepare("
         SELECT r.*, 
                e.first_name, e.last_name, e.employee_code,
                rev.first_name as reviewer_first_name, rev.last_name as reviewer_last_name,
@@ -222,8 +376,10 @@ Router::get('/api/performance-reviews', function() {
         JOIN employees e ON r.employee_id = e.id
         JOIN employees rev ON r.reviewer_id = rev.id
         JOIN performance_cycles c ON r.cycle_id = c.id
+        $whereSql
         ORDER BY r.created_at DESC
     ");
+    $stmt->execute($params);
     $reviews = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
     foreach ($reviews as &$r) {
@@ -248,9 +404,35 @@ Router::get('/api/performance-reviews', function() {
 });
 
 Router::post('/api/performance-reviews', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     global $input;
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+
+    $targetEmpId = (int)($input['employee_id'] ?? 0);
+    $reviewerId = (int)($input['reviewer_id'] ?? 0);
+    if ($scope['type'] === 'self') {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Employees cannot create performance reviews.']);
+        return;
+    }
+    if ($scope['type'] === 'manager') {
+        $allowed = in_array($targetEmpId, $scope['allowed_emp_ids'], true);
+        if (!$allowed) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Target employee is outside your reporting team.']);
+            return;
+        }
+    } elseif (!authorizePerformanceEmployeeTarget($db, $user, $scope, $targetEmpId)) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Target employee is outside your reporting hierarchy.']);
+        return;
+    }
+    if ($scope['type'] !== 'all' && !authorizePerformanceEmployeeTarget($db, $user, $scope, $reviewerId)) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Reviewer is outside your reporting hierarchy.']);
+        return;
+    }
     
     $stmt = $db->prepare("
         INSERT INTO performance_reviews (
@@ -287,8 +469,9 @@ Router::post('/api/performance-reviews', function() {
 });
 
 Router::get('/api/performance-reviews/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
     
     $stmt = $db->prepare("
         SELECT r.*, 
@@ -307,6 +490,14 @@ Router::get('/api/performance-reviews/{id}', function($id) {
     if (!$r) {
         http_response_code(404);
         echo json_encode(['message' => 'Not found']);
+        return;
+    }
+
+    $allowed = authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$r['employee_id'])
+        || ($scope['type'] === 'manager' && $scope['caller_emp_id'] > 0 && (int)$r['reviewer_id'] === $scope['caller_emp_id']);
+    if (!$allowed) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Review is outside your authorized scope.']);
         return;
     }
     
@@ -330,9 +521,10 @@ Router::get('/api/performance-reviews/{id}', function($id) {
 });
 
 Router::put('/api/performance-reviews/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     global $input;
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
     
     // Fetch existing
     $stmt = $db->prepare("SELECT * FROM performance_reviews WHERE id = ?");
@@ -342,6 +534,33 @@ Router::put('/api/performance-reviews/{id}', function($id) {
         http_response_code(404);
         echo json_encode(['message' => 'Not found']);
         return;
+    }
+
+    if ($scope['type'] === 'self') {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Employees cannot modify performance reviews.']);
+        return;
+    }
+    $allowedExisting = authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$existing['employee_id'])
+        || ($scope['type'] === 'manager' && $scope['caller_emp_id'] > 0 && (int)$existing['reviewer_id'] === $scope['caller_emp_id']);
+    if (!$allowedExisting) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Review is outside your authorized scope.']);
+        return;
+    }
+    if (isset($input['employee_id']) && !authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$input['employee_id'])) {
+        if (!($scope['type'] === 'manager' && $scope['caller_emp_id'] > 0 && (int)$existing['reviewer_id'] === $scope['caller_emp_id'] && (int)$input['employee_id'] === (int)$existing['employee_id'])) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Target employee is outside your authorized scope.']);
+            return;
+        }
+    }
+    if (isset($input['reviewer_id']) && (int)$input['reviewer_id'] !== (int)$existing['reviewer_id']) {
+        if (!authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$input['reviewer_id'])) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Reviewer is outside your reporting hierarchy.']);
+            return;
+        }
     }
     
     $c_id = isset($input['cycle_id']) ? $input['cycle_id'] : $existing['cycle_id'];
@@ -378,8 +597,23 @@ Router::put('/api/performance-reviews/{id}', function($id) {
 });
 
 Router::delete('/api/performance-reviews/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+
+    $existStmt = $db->prepare("SELECT id, employee_id, reviewer_id FROM performance_reviews WHERE id = ?");
+    $existStmt->execute([$id]);
+    $existing = $existStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$existing) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Not found']);
+        return;
+    }
+    if ($scope['type'] === 'self' || ($scope['type'] !== 'all' && !authorizePerformanceEmployeeTarget($db, $user, $scope, (int)$existing['employee_id']))) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: You do not have permission to delete this review.']);
+        return;
+    }
     $stmt = $db->prepare("DELETE FROM performance_reviews WHERE id = ?");
     $stmt->execute([$id]);
     echo json_encode(['message' => 'Review deleted']);
@@ -390,10 +624,23 @@ Router::delete('/api/performance-reviews/{id}', function($id) {
 // ==========================================
 
 Router::get('/api/reports/performance/employee-ratings', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+
+    $whereSql = '';
+    $params = [];
+    if ($scope['type'] !== 'all') {
+        if (empty($scope['allowed_emp_ids'])) {
+            echo json_encode(['data' => [], 'summary' => ['total_reviews' => 0, 'average_overall_rating' => 0]]);
+            return;
+        }
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $whereSql = "WHERE r.employee_id IN ($placeholders)";
+        $params = $scope['allowed_emp_ids'];
+    }
     
-    $stmt = $db->query("
+    $stmt = $db->prepare("
         SELECT r.*, 
                e.first_name as e_fn, e.last_name as e_ln, e.employee_code, e.department_id,
                d.name as department_name, des.title as designation_name,
@@ -405,8 +652,10 @@ Router::get('/api/reports/performance/employee-ratings', function() {
         LEFT JOIN designations des ON e.designation_id = des.id
         JOIN employees rev ON r.reviewer_id = rev.id
         JOIN performance_cycles c ON r.cycle_id = c.id
+        $whereSql
         ORDER BY r.created_at DESC
     ");
+    $stmt->execute($params);
     $reviews = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
     $formattedData = [];
@@ -465,30 +714,65 @@ Router::get('/api/reports/performance/employee-ratings', function() {
 });
 
 Router::get('/api/reports/performance/department-performance', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
-    
+    $scope = resolvePerformanceScope($db, $user);
+
+    if ($scope['type'] !== 'all' && empty($scope['allowed_emp_ids'])) {
+        echo json_encode([
+            'data' => [],
+            'summary' => [
+                'total_departments' => 0,
+                'overall_company_avg_rating' => 0,
+                'overall_goal_completion_percentage' => 0
+            ]
+        ]);
+        return;
+    }
+
     // Get all departments
     $depts = $db->query("SELECT id, name FROM departments ORDER BY name ASC")->fetchAll(PDO::FETCH_ASSOC);
-    
-    // Get employee counts per department
-    $empCounts = $db->query("SELECT department_id, COUNT(*) as c FROM employees WHERE deleted_at IS NULL GROUP BY department_id")->fetchAll(PDO::FETCH_KEY_PAIR);
-    
-    // Get all reviews with overall rating calculations
-    $reviews = $db->query("
-        SELECT r.employee_id, r.status, e.department_id,
-               (r.rating_technical_skills + r.rating_communication + r.rating_teamwork + r.rating_leadership + 
-                r.rating_productivity + r.rating_problem_solving + r.rating_attendance + r.rating_goal_achievement) / 8 as overall
-        FROM performance_reviews r
-        JOIN employees e ON r.employee_id = e.id
-    ")->fetchAll(PDO::FETCH_ASSOC);
-    
-    // Get all goals
-    $goals = $db->query("
-        SELECT g.employee_id, g.status, g.progress, e.department_id
-        FROM performance_goals g
-        JOIN employees e ON g.employee_id = e.id
-    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    if ($scope['type'] === 'all') {
+        $empCounts = $db->query("SELECT department_id, COUNT(*) as c FROM employees WHERE deleted_at IS NULL GROUP BY department_id")->fetchAll(PDO::FETCH_KEY_PAIR);
+        $reviews = $db->query("
+            SELECT r.employee_id, r.status, e.department_id,
+                   (r.rating_technical_skills + r.rating_communication + r.rating_teamwork + r.rating_leadership +
+                    r.rating_productivity + r.rating_problem_solving + r.rating_attendance + r.rating_goal_achievement) / 8 as overall
+            FROM performance_reviews r
+            JOIN employees e ON r.employee_id = e.id
+        ")->fetchAll(PDO::FETCH_ASSOC);
+        $goals = $db->query("
+            SELECT g.employee_id, g.status, g.progress, e.department_id
+            FROM performance_goals g
+            JOIN employees e ON g.employee_id = e.id
+        ")->fetchAll(PDO::FETCH_ASSOC);
+    } else {
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $ecStmt = $db->prepare("SELECT department_id, COUNT(*) as c FROM employees WHERE deleted_at IS NULL AND id IN ($placeholders) GROUP BY department_id");
+        $ecStmt->execute($scope['allowed_emp_ids']);
+        $empCounts = $ecStmt->fetchAll(PDO::FETCH_KEY_PAIR);
+
+        $rStmt = $db->prepare("
+            SELECT r.employee_id, r.status, e.department_id,
+                   (r.rating_technical_skills + r.rating_communication + r.rating_teamwork + r.rating_leadership +
+                    r.rating_productivity + r.rating_problem_solving + r.rating_attendance + r.rating_goal_achievement) / 8 as overall
+            FROM performance_reviews r
+            JOIN employees e ON r.employee_id = e.id
+            WHERE r.employee_id IN ($placeholders)
+        ");
+        $rStmt->execute($scope['allowed_emp_ids']);
+        $reviews = $rStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $gStmt = $db->prepare("
+            SELECT g.employee_id, g.status, g.progress, e.department_id
+            FROM performance_goals g
+            JOIN employees e ON g.employee_id = e.id
+            WHERE g.employee_id IN ($placeholders)
+        ");
+        $gStmt->execute($scope['allowed_emp_ids']);
+        $goals = $gStmt->fetchAll(PDO::FETCH_ASSOC);
+    }
     
     $reportData = [];
     foreach ($depts as $dept) {
@@ -552,10 +836,35 @@ Router::get('/api/reports/performance/department-performance', function() {
 });
 
 Router::get('/api/reports/performance/goal-completion', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolvePerformanceScope($db, $user);
+
+    $whereSql = '';
+    $params = [];
+    if ($scope['type'] !== 'all') {
+        if (empty($scope['allowed_emp_ids'])) {
+            echo json_encode([
+                'data' => [],
+                'summary' => [
+                    'total_goals' => 0,
+                    'completed_goals' => 0,
+                    'in_progress_goals' => 0,
+                    'pending_goals' => 0,
+                    'cancelled_goals' => 0,
+                    'average_progress' => 0,
+                    'goal_completion_percentage' => 0,
+                    'overdue_goals' => 0
+                ]
+            ]);
+            return;
+        }
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $whereSql = "WHERE g.employee_id IN ($placeholders)";
+        $params = $scope['allowed_emp_ids'];
+    }
     
-    $stmt = $db->query("
+    $stmt = $db->prepare("
         SELECT g.*, 
                e.first_name as e_fn, e.last_name as e_ln, e.employee_code, e.department_id,
                d.name as department_name,
@@ -564,8 +873,10 @@ Router::get('/api/reports/performance/goal-completion', function() {
         JOIN employees e ON g.employee_id = e.id
         LEFT JOIN departments d ON e.department_id = d.id
         JOIN performance_cycles c ON g.cycle_id = c.id
+        $whereSql
         ORDER BY g.deadline ASC
     ");
+    $stmt->execute($params);
     $goals = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
     $today = date('Y-m-d');
@@ -640,9 +951,10 @@ Router::get('/api/reports/performance/goal-completion', function() {
 });
 
 Router::get('/api/reports/performance/training-completion', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
-    
+    $scope = resolvePerformanceScope($db, $user);
+
     // Fetch all trainings with trainer info
     $trainingsStmt = $db->query("
         SELECT t.*, 
@@ -652,18 +964,35 @@ Router::get('/api/reports/performance/training-completion', function() {
         ORDER BY t.start_date DESC
     ");
     $trainings = $trainingsStmt->fetchAll(PDO::FETCH_ASSOC);
-    
-    // Fetch all attendees with employee details
-    $attendeesStmt = $db->query("
-        SELECT ta.*, 
-               e.first_name, e.last_name, e.employee_code, e.department_id,
-               d.name as department_name,
-               0 as has_cert
-        FROM training_attendees ta
-        JOIN employees e ON ta.employee_id = e.id
-        LEFT JOIN departments d ON e.department_id = d.id
-    ");
-    $allAttendees = $attendeesStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    if ($scope['type'] === 'all') {
+        $attendeesStmt = $db->query("
+            SELECT ta.*,
+                   e.first_name, e.last_name, e.employee_code, e.department_id,
+                   d.name as department_name,
+                   0 as has_cert
+            FROM training_attendees ta
+            JOIN employees e ON ta.employee_id = e.id
+            LEFT JOIN departments d ON e.department_id = d.id
+        ");
+        $allAttendees = $attendeesStmt->fetchAll(PDO::FETCH_ASSOC);
+    } elseif (empty($scope['allowed_emp_ids'])) {
+        $allAttendees = [];
+    } else {
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $attendeesStmt = $db->prepare("
+            SELECT ta.*,
+                   e.first_name, e.last_name, e.employee_code, e.department_id,
+                   d.name as department_name,
+                   0 as has_cert
+            FROM training_attendees ta
+            JOIN employees e ON ta.employee_id = e.id
+            LEFT JOIN departments d ON e.department_id = d.id
+            WHERE ta.employee_id IN ($placeholders)
+        ");
+        $attendeesStmt->execute($scope['allowed_emp_ids']);
+        $allAttendees = $attendeesStmt->fetchAll(PDO::FETCH_ASSOC);
+    }
     
     // Group attendees by training_id
     $attendeesByTraining = [];
