@@ -28,6 +28,11 @@ export const leaveService = {
     return response.data;
   },
 
+  getAdjustableEmployees: async () => {
+    const response = await api.get('/leave-balances/adjustable-employees');
+    return response.data;
+  },
+
   adjustLeaveBalance: async (employeeId, data) => {
     const response = await api.post(`/employees/${employeeId}/leave-balances/adjust`, data);
     return response.data;

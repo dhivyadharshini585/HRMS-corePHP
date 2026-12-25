@@ -7,6 +7,73 @@ require_once __DIR__ . '/core/Auth.php';
 // TRAININGS CRUD
 // ==========================================
 
+if (!function_exists('resolveTrainingScope')) {
+    function resolveTrainingScope(PDO $db, array $user): array {
+        $roles = $user['roles'] ?? [];
+        if (!empty($user['role']) && !in_array($user['role'], $roles, true)) {
+            $roles[] = $user['role'];
+        }
+        $userId = (int)($user['user_id'] ?? $user['id'] ?? 0);
+        $callerEmpId = !empty($user['employee_id'])
+            ? (int)$user['employee_id']
+            : (function_exists('getLoggedInEmployeeId') ? (int)getLoggedInEmployeeId($userId, $db) : 0);
+
+        if (in_array('Super Admin', $roles, true)) {
+            return ['type' => 'all', 'can_manage' => true, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => []];
+        }
+
+        if (in_array('HR Admin', $roles, true)) {
+            $hrScope = function_exists('resolveHrAdminHierarchyScope')
+                ? resolveHrAdminHierarchyScope($db, $user)
+                : ['caller_emp_id' => 0, 'team_ids' => []];
+            $hrEmpId = (int)($hrScope['caller_emp_id'] ?? 0);
+            $teamIds = array_values(array_map('intval', $hrScope['team_ids'] ?? []));
+            $allowedIds = $hrEmpId > 0 ? array_values(array_unique(array_merge([$hrEmpId], $teamIds))) : [];
+            return ['type' => 'hr_admin', 'can_manage' => true, 'caller_emp_id' => $hrEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        if (in_array('HR Executive', $roles, true)) {
+            $hrExecScope = function_exists('resolveHrExecutiveHierarchyScope')
+                ? resolveHrExecutiveHierarchyScope($db, $user)
+                : ['caller_emp_id' => 0, 'team_ids' => []];
+            $hreEmpId = (int)($hrExecScope['caller_emp_id'] ?? 0);
+            $teamIds = array_values(array_map('intval', $hrExecScope['team_ids'] ?? []));
+            $allowedIds = $hreEmpId > 0 ? array_values(array_unique(array_merge([$hreEmpId], $teamIds))) : [];
+            return ['type' => 'hr_executive', 'can_manage' => true, 'caller_emp_id' => $hreEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        if (in_array('Manager', $roles, true) && $callerEmpId > 0) {
+            $desc = function_exists('getEmployeeDescendantIds')
+                ? array_map('intval', getEmployeeDescendantIds($db, $callerEmpId))
+                : [];
+            $allowedIds = array_values(array_unique(array_merge([$callerEmpId], $desc)));
+            return ['type' => 'manager', 'can_manage' => false, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
+        return ['type' => 'self', 'can_manage' => false, 'caller_emp_id' => $callerEmpId, 'allowed_emp_ids' => $callerEmpId > 0 ? [$callerEmpId] : []];
+    }
+}
+
+if (!function_exists('authorizeTrainingAttendeeEmployee')) {
+    function authorizeTrainingAttendeeEmployee(PDO $db, array $user, array $scope, int $targetEmpId): bool {
+        if ($scope['type'] === 'all') {
+            return true;
+        }
+        if ($targetEmpId <= 0) {
+            return false;
+        }
+        if ($scope['type'] === 'hr_admin') {
+            $auth = authorizeHrAdminTargetEmployee($db, $user, $targetEmpId, true);
+            return !empty($auth['ok']);
+        }
+        if ($scope['type'] === 'hr_executive') {
+            $auth = authorizeHrExecutiveTargetEmployee($db, $user, $targetEmpId, true);
+            return !empty($auth['ok']);
+        }
+        return in_array($targetEmpId, $scope['allowed_emp_ids'], true);
+    }
+}
+
 Router::get('/api/trainings', function() {
     Auth::authenticate();
     $db = Database::getConnection();
@@ -46,8 +113,14 @@ Router::get('/api/trainings', function() {
 });
 
 Router::post('/api/trainings', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveTrainingScope($db, $user);
+    if (empty($scope['can_manage'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can manage trainings.']);
+        return;
+    }
     $data = json_decode(file_get_contents('php://input'), true);
     
     if (empty($data['training_name']) || empty($data['start_date']) || empty($data['end_date']) || empty($data['status'])) {
@@ -81,8 +154,9 @@ Router::post('/api/trainings', function() {
 });
 
 Router::get('/api/trainings/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveTrainingScope($db, $user);
     
     $stmt = $db->prepare("SELECT * FROM trainings WHERE id = ?");
     $stmt->execute([$id]);
@@ -102,14 +176,28 @@ Router::get('/api/trainings/{id}', function($id) {
         $training['trainer'] = null;
     }
     
-    $stmt3 = $db->prepare("
-        SELECT ta.*, e.first_name, e.last_name, e.employee_code 
-        FROM training_attendees ta
-        JOIN employees e ON ta.employee_id = e.id
-        WHERE ta.training_id = ?
-    ");
-    $stmt3->execute([$id]);
-    $attendees = $stmt3->fetchAll(PDO::FETCH_ASSOC);
+    if ($scope['type'] === 'all') {
+        $stmt3 = $db->prepare("
+            SELECT ta.*, e.first_name, e.last_name, e.employee_code
+            FROM training_attendees ta
+            JOIN employees e ON ta.employee_id = e.id
+            WHERE ta.training_id = ?
+        ");
+        $stmt3->execute([$id]);
+        $attendees = $stmt3->fetchAll(PDO::FETCH_ASSOC);
+    } elseif (empty($scope['allowed_emp_ids'])) {
+        $attendees = [];
+    } else {
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $stmt3 = $db->prepare("
+            SELECT ta.*, e.first_name, e.last_name, e.employee_code
+            FROM training_attendees ta
+            JOIN employees e ON ta.employee_id = e.id
+            WHERE ta.training_id = ? AND ta.employee_id IN ($placeholders)
+        ");
+        $stmt3->execute(array_merge([$id], $scope['allowed_emp_ids']));
+        $attendees = $stmt3->fetchAll(PDO::FETCH_ASSOC);
+    }
     
     $training['attendees'] = [];
     foreach ($attendees as $a) {
@@ -131,8 +219,14 @@ Router::get('/api/trainings/{id}', function($id) {
 });
 
 Router::put('/api/trainings/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveTrainingScope($db, $user);
+    if (empty($scope['can_manage'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can update trainings.']);
+        return;
+    }
     $data = json_decode(file_get_contents('php://input'), true);
     
     $stmt = $db->prepare("SELECT * FROM trainings WHERE id = ?");
@@ -176,8 +270,14 @@ Router::put('/api/trainings/{id}', function($id) {
 });
 
 Router::delete('/api/trainings/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveTrainingScope($db, $user);
+    if (empty($scope['can_manage'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can delete trainings.']);
+        return;
+    }
     $stmt = $db->prepare("DELETE FROM trainings WHERE id = ?");
     $stmt->execute([$id]);
     echo json_encode(['message' => 'Training deleted successfully']);
@@ -188,14 +288,27 @@ Router::delete('/api/trainings/{id}', function($id) {
 // ==========================================
 
 Router::get('/api/training-attendees', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
-    
-    // Simplification for migration: return all if admin, else return for logged in user.
-    // We'll just return all attendees matching query params for now to get frontend working.
+    $scope = resolveTrainingScope($db, $user);
     
     $training_id = $_GET['training_id'] ?? null;
     $employee_id = $_GET['employee_id'] ?? null;
+
+    if ($scope['type'] !== 'all') {
+        if ($employee_id !== null && $employee_id !== '') {
+            $reqEmpId = is_numeric($employee_id) ? (int)$employee_id : 0;
+            if (!authorizeTrainingAttendeeEmployee($db, $user, $scope, $reqEmpId)) {
+                http_response_code(403);
+                echo json_encode(['message' => 'Unauthorized: Employee is outside your authorized scope.']);
+                return;
+            }
+        }
+        if (empty($scope['allowed_emp_ids'])) {
+            echo json_encode([]);
+            return;
+        }
+    }
     
     $sql = "
         SELECT ta.*, 
@@ -211,13 +324,18 @@ Router::get('/api/training-attendees', function() {
     ";
     
     $params = [];
+    if ($scope['type'] !== 'all') {
+        $placeholders = implode(',', array_fill(0, count($scope['allowed_emp_ids']), '?'));
+        $sql .= " AND ta.employee_id IN ($placeholders)";
+        $params = array_merge($params, $scope['allowed_emp_ids']);
+    }
     if ($training_id) {
         $sql .= " AND ta.training_id = ?";
         $params[] = $training_id;
     }
     if ($employee_id) {
         $sql .= " AND ta.employee_id = ?";
-        $params[] = $employee_id;
+        $params[] = (int)$employee_id;
     }
     
     $stmt = $db->prepare($sql);
@@ -256,13 +374,26 @@ Router::get('/api/training-attendees', function() {
 });
 
 Router::post('/api/training-attendees', function() {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveTrainingScope($db, $user);
+    if (empty($scope['can_manage'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can enroll training attendees.']);
+        return;
+    }
     $data = json_decode(file_get_contents('php://input'), true);
     
     if (empty($data['training_id']) || empty($data['employee_id'])) {
         http_response_code(422);
         echo json_encode(['message' => 'Validation error', 'errors' => ['fields' => ['Required fields missing']]]);
+        return;
+    }
+
+    $targetEmpId = (int)$data['employee_id'];
+    if (!authorizeTrainingAttendeeEmployee($db, $user, $scope, $targetEmpId)) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Employee is outside your reporting hierarchy.']);
         return;
     }
     
@@ -298,8 +429,9 @@ Router::post('/api/training-attendees', function() {
 });
 
 Router::get('/api/training-attendees/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveTrainingScope($db, $user);
     $stmt = $db->prepare("SELECT * FROM training_attendees WHERE id = ?");
     $stmt->execute([$id]);
     $record = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -309,13 +441,24 @@ Router::get('/api/training-attendees/{id}', function($id) {
         echo json_encode(['message' => 'Not found']);
         return;
     }
+    if (!authorizeTrainingAttendeeEmployee($db, $user, $scope, (int)$record['employee_id'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Attendee record is outside your authorized scope.']);
+        return;
+    }
     
     echo json_encode($record);
 });
 
 Router::put('/api/training-attendees/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveTrainingScope($db, $user);
+    if (empty($scope['can_manage'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can update attendee records.']);
+        return;
+    }
     $data = json_decode(file_get_contents('php://input'), true);
     
     $stmt = $db->prepare("SELECT * FROM training_attendees WHERE id = ?");
@@ -325,6 +468,11 @@ Router::put('/api/training-attendees/{id}', function($id) {
     if (!$existing) {
         http_response_code(404);
         echo json_encode(['message' => 'Not found']);
+        return;
+    }
+    if (!authorizeTrainingAttendeeEmployee($db, $user, $scope, (int)$existing['employee_id'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Attendee is outside your reporting hierarchy.']);
         return;
     }
     
@@ -365,8 +513,27 @@ Router::put('/api/training-attendees/{id}', function($id) {
 });
 
 Router::delete('/api/training-attendees/{id}', function($id) {
-    Auth::authenticate();
+    $user = Auth::user();
     $db = Database::getConnection();
+    $scope = resolveTrainingScope($db, $user);
+    if (empty($scope['can_manage'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Only administrators can remove attendee records.']);
+        return;
+    }
+    $existStmt = $db->prepare("SELECT id, employee_id FROM training_attendees WHERE id = ?");
+    $existStmt->execute([$id]);
+    $existing = $existStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$existing) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Not found']);
+        return;
+    }
+    if (!authorizeTrainingAttendeeEmployee($db, $user, $scope, (int)$existing['employee_id'])) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Attendee is outside your reporting hierarchy.']);
+        return;
+    }
     $stmt = $db->prepare("DELETE FROM training_attendees WHERE id = ?");
     $stmt->execute([$id]);
     echo json_encode(['message' => 'Deleted successfully']);

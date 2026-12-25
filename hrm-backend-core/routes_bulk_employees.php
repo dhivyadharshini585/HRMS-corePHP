@@ -64,6 +64,72 @@ function generateBulkInitialPassword(int $length = 12): string {
  * Canonical 39-column template definition (26 preserved Employee_Master columns + 13 manual form columns).
  */
 function getBulkEmployeeTemplateColumns(): array {
+    if ($hrScope !== null && (int)($hrScope['caller_emp_id'] ?? 0) > 0) {
+        $batchMgrIndex = [];
+        foreach ($results as $resRow) {
+            $eCode = strtolower((string)($resRow['normalized']['employee_code'] ?? ''));
+            if ($eCode !== '' && !isset($batchMgrIndex[$eCode])) {
+                $batchMgrIndex[$eCode] = [
+                    'manager_id' => $resRow['normalized']['manager_id'],
+                    'manager_code' => strtolower((string)($resRow['normalized']['manager_code'] ?? '')),
+                    'valid' => $resRow['valid'],
+                ];
+            }
+        }
+
+        foreach ($results as &$resRow) {
+            if ($resRow['normalized']['manager_id'] === null && $resRow['normalized']['manager_code'] !== '') {
+                $currCode = strtolower((string)$resRow['normalized']['manager_code']);
+                $visited = [strtolower((string)$resRow['normalized']['employee_code']) => true];
+                $chainError = null;
+                $steps = 0;
+
+                while ($currCode !== '' && $steps < 50) {
+                    if (isset($visited[$currCode])) {
+                        $chainError = 'Circular reporting relationship detected in bulk import rows.';
+                        break;
+                    }
+                    $visited[$currCode] = true;
+                    $steps++;
+
+                    if (!isset($batchMgrIndex[$currCode])) {
+                        $chainError = "Manager ID '{$currCode}' does not resolve to an authorized hierarchy manager.";
+                        break;
+                    }
+
+                    $node = $batchMgrIndex[$currCode];
+                    if (!$node['valid']) {
+                        $chainError = "Same-batch Reporting Manager '{$currCode}' failed validation or is outside your reporting hierarchy.";
+                        break;
+                    }
+
+                    if ($node['manager_id'] !== null) {
+                        if (!in_array((int)$node['manager_id'], $hrAllowedMgrIds, true)) {
+                            $chainError = "Same-batch Reporting Manager chain terminates outside your reporting hierarchy.";
+                        }
+                        break;
+                    }
+
+                    $currCode = $node['manager_code'];
+                    if ($currCode === '') {
+                        $chainError = 'Same-batch Reporting Manager chain does not terminate within your reporting hierarchy.';
+                        break;
+                    }
+                }
+
+                if ($chainError !== null) {
+                    $resRow['errors'][] = $chainError;
+                    if ($resRow['valid']) {
+                        $resRow['valid'] = false;
+                        $validCount--;
+                        $invalidCount++;
+                    }
+                }
+            }
+        }
+        unset($resRow);
+    }
+
     return [
         // Preserved 26 Employee_Master columns (do not rename or delete)
         'Employee ID',
@@ -237,10 +303,17 @@ function matchAllowedValue(string $input, array $allowed): ?string {
 /**
  * Validates and normalizes all parsed rows against DB reference data and in-file duplicates.
  */
-function validateBulkEmployeeRows(array $rawRowsWithNumbers, array $refData, bool $isSuperAdmin, bool $canCreateLogins = true): array {
+function validateBulkEmployeeRows(array $rawRowsWithNumbers, array $refData, bool $isSuperAdmin, bool $canCreateLogins = true, ?array $hrScope = null): array {
     $seenCodes = [];
     $seenEmails = [];
     $batchCodes = [];
+    $hrAllowedMgrIds = null;
+    if ($hrScope !== null) {
+        $callerEmpId = (int)($hrScope['caller_emp_id'] ?? 0);
+        $hrAllowedMgrIds = $callerEmpId > 0
+            ? array_values(array_unique(array_merge([$callerEmpId], array_map('intval', $hrScope['team_ids'] ?? []))))
+            : [];
+    }
 
     // First pass: collect all non-empty Employee IDs in the uploaded sheet for Manager ID cross-row validation
     foreach ($rawRowsWithNumbers as $entry) {
@@ -456,13 +529,20 @@ function validateBulkEmployeeRows(array $rawRowsWithNumbers, array $refData, boo
 
         // Manager ID (must exist in DB or in this sheet, and not self)
         $managerId = null;
-        if ($managerCodeRaw !== '') {
+        if ($hrScope !== null && (int)($hrScope['caller_emp_id'] ?? 0) <= 0) {
+            $errors[] = "Unauthorized: Your account is not linked to an active employee profile.";
+        } elseif ($hrScope !== null && $managerCodeRaw === '') {
+            $errors[] = "Reporting Manager (Manager ID) is required for hierarchy-scoped bulk import.";
+        } elseif ($managerCodeRaw !== '') {
             if ($employeeCode !== '' && strcasecmp($managerCodeRaw, $employeeCode) === 0) {
                 $errors[] = "Manager ID cannot reference the employee's own Employee ID ('{$employeeCode}').";
             } else {
                 $mgrKey = strtolower($managerCodeRaw);
                 if (isset($refData['emp_by_code'][$mgrKey])) {
                     $managerId = (int)$refData['emp_by_code'][$mgrKey]['id'];
+                    if ($hrAllowedMgrIds !== null && !in_array($managerId, $hrAllowedMgrIds, true)) {
+                        $errors[] = "Manager ID '{$managerCodeRaw}' is outside your reporting hierarchy.";
+                    }
                 } elseif (!isset($batchCodes[$mgrKey])) {
                     $errors[] = "Manager ID '{$managerCodeRaw}' does not match any existing employee or row in this file.";
                 }
@@ -618,6 +698,72 @@ function validateBulkEmployeeRows(array $rawRowsWithNumbers, array $refData, boo
         ];
     }
 
+    if ($hrScope !== null && (int)($hrScope['caller_emp_id'] ?? 0) > 0) {
+        $batchMgrIndex = [];
+        foreach ($results as $resRow) {
+            $eCode = strtolower((string)($resRow['normalized']['employee_code'] ?? ''));
+            if ($eCode !== '' && !isset($batchMgrIndex[$eCode])) {
+                $batchMgrIndex[$eCode] = [
+                    'manager_id' => $resRow['normalized']['manager_id'],
+                    'manager_code' => strtolower((string)($resRow['normalized']['manager_code'] ?? '')),
+                    'valid' => $resRow['valid'],
+                ];
+            }
+        }
+
+        foreach ($results as &$resRow) {
+            if ($resRow['normalized']['manager_id'] === null && $resRow['normalized']['manager_code'] !== '') {
+                $currCode = strtolower((string)$resRow['normalized']['manager_code']);
+                $visited = [strtolower((string)$resRow['normalized']['employee_code']) => true];
+                $chainError = null;
+                $steps = 0;
+
+                while ($currCode !== '' && $steps < 50) {
+                    if (isset($visited[$currCode])) {
+                        $chainError = 'Circular reporting relationship detected in bulk import rows.';
+                        break;
+                    }
+                    $visited[$currCode] = true;
+                    $steps++;
+
+                    if (!isset($batchMgrIndex[$currCode])) {
+                        $chainError = "Manager ID '{$currCode}' does not resolve to an authorized hierarchy manager.";
+                        break;
+                    }
+
+                    $node = $batchMgrIndex[$currCode];
+                    if (!$node['valid']) {
+                        $chainError = "Same-batch Reporting Manager '{$currCode}' failed validation or is outside your reporting hierarchy.";
+                        break;
+                    }
+
+                    if ($node['manager_id'] !== null) {
+                        if (!in_array((int)$node['manager_id'], $hrAllowedMgrIds, true)) {
+                            $chainError = "Same-batch Reporting Manager chain terminates outside your reporting hierarchy.";
+                        }
+                        break;
+                    }
+
+                    $currCode = $node['manager_code'];
+                    if ($currCode === '') {
+                        $chainError = 'Same-batch Reporting Manager chain does not terminate within your reporting hierarchy.';
+                        break;
+                    }
+                }
+
+                if ($chainError !== null) {
+                    $resRow['errors'][] = $chainError;
+                    if ($resRow['valid']) {
+                        $resRow['valid'] = false;
+                        $validCount--;
+                        $invalidCount++;
+                    }
+                }
+            }
+        }
+        unset($resRow);
+    }
+
     return [
         'total_rows' => count($results),
         'valid_count' => $validCount,
@@ -747,6 +893,72 @@ function parseUploadedBulkExcel(array $file): array {
 
     if (empty($dataRows)) {
         throw new Exception('The uploaded Excel file contains headers but no employee data rows.', 400);
+    }
+
+    if ($hrScope !== null && (int)($hrScope['caller_emp_id'] ?? 0) > 0) {
+        $batchMgrIndex = [];
+        foreach ($results as $resRow) {
+            $eCode = strtolower((string)($resRow['normalized']['employee_code'] ?? ''));
+            if ($eCode !== '' && !isset($batchMgrIndex[$eCode])) {
+                $batchMgrIndex[$eCode] = [
+                    'manager_id' => $resRow['normalized']['manager_id'],
+                    'manager_code' => strtolower((string)($resRow['normalized']['manager_code'] ?? '')),
+                    'valid' => $resRow['valid'],
+                ];
+            }
+        }
+
+        foreach ($results as &$resRow) {
+            if ($resRow['normalized']['manager_id'] === null && $resRow['normalized']['manager_code'] !== '') {
+                $currCode = strtolower((string)$resRow['normalized']['manager_code']);
+                $visited = [strtolower((string)$resRow['normalized']['employee_code']) => true];
+                $chainError = null;
+                $steps = 0;
+
+                while ($currCode !== '' && $steps < 50) {
+                    if (isset($visited[$currCode])) {
+                        $chainError = 'Circular reporting relationship detected in bulk import rows.';
+                        break;
+                    }
+                    $visited[$currCode] = true;
+                    $steps++;
+
+                    if (!isset($batchMgrIndex[$currCode])) {
+                        $chainError = "Manager ID '{$currCode}' does not resolve to an authorized hierarchy manager.";
+                        break;
+                    }
+
+                    $node = $batchMgrIndex[$currCode];
+                    if (!$node['valid']) {
+                        $chainError = "Same-batch Reporting Manager '{$currCode}' failed validation or is outside your reporting hierarchy.";
+                        break;
+                    }
+
+                    if ($node['manager_id'] !== null) {
+                        if (!in_array((int)$node['manager_id'], $hrAllowedMgrIds, true)) {
+                            $chainError = "Same-batch Reporting Manager chain terminates outside your reporting hierarchy.";
+                        }
+                        break;
+                    }
+
+                    $currCode = $node['manager_code'];
+                    if ($currCode === '') {
+                        $chainError = 'Same-batch Reporting Manager chain does not terminate within your reporting hierarchy.';
+                        break;
+                    }
+                }
+
+                if ($chainError !== null) {
+                    $resRow['errors'][] = $chainError;
+                    if ($resRow['valid']) {
+                        $resRow['valid'] = false;
+                        $validCount--;
+                        $invalidCount++;
+                    }
+                }
+            }
+        }
+        unset($resRow);
     }
 
     return [
@@ -938,7 +1150,9 @@ Router::post('/api/employees/bulk-preview', function() {
         }
         $parsed = parseUploadedBulkExcel($_FILES['file']);
         $ref = getBulkImportReferenceData($db, $isSuperAdmin);
-        $validation = validateBulkEmployeeRows($parsed['rows'], $ref, $isSuperAdmin, $canCreateLogins);
+        $hrScope = (function_exists('resolveHrAdminHierarchyScope') ? resolveHrAdminHierarchyScope($db, $caller) : null)
+            ?? (function_exists('resolveHrExecutiveHierarchyScope') ? resolveHrExecutiveHierarchyScope($db, $caller) : null);
+        $validation = validateBulkEmployeeRows($parsed['rows'], $ref, $isSuperAdmin, $canCreateLogins, $hrScope);
 
         echo json_encode([
             'sheet_name' => $parsed['sheet_name'],
@@ -947,7 +1161,73 @@ Router::post('/api/employees/bulk-preview', function() {
             'valid_count' => $validation['valid_count'],
             'invalid_count' => $validation['invalid_count'],
             'rows' => array_map(function($r) {
-                return [
+                if ($hrScope !== null && (int)($hrScope['caller_emp_id'] ?? 0) > 0) {
+        $batchMgrIndex = [];
+        foreach ($results as $resRow) {
+            $eCode = strtolower((string)($resRow['normalized']['employee_code'] ?? ''));
+            if ($eCode !== '' && !isset($batchMgrIndex[$eCode])) {
+                $batchMgrIndex[$eCode] = [
+                    'manager_id' => $resRow['normalized']['manager_id'],
+                    'manager_code' => strtolower((string)($resRow['normalized']['manager_code'] ?? '')),
+                    'valid' => $resRow['valid'],
+                ];
+            }
+        }
+
+        foreach ($results as &$resRow) {
+            if ($resRow['normalized']['manager_id'] === null && $resRow['normalized']['manager_code'] !== '') {
+                $currCode = strtolower((string)$resRow['normalized']['manager_code']);
+                $visited = [strtolower((string)$resRow['normalized']['employee_code']) => true];
+                $chainError = null;
+                $steps = 0;
+
+                while ($currCode !== '' && $steps < 50) {
+                    if (isset($visited[$currCode])) {
+                        $chainError = 'Circular reporting relationship detected in bulk import rows.';
+                        break;
+                    }
+                    $visited[$currCode] = true;
+                    $steps++;
+
+                    if (!isset($batchMgrIndex[$currCode])) {
+                        $chainError = "Manager ID '{$currCode}' does not resolve to an authorized hierarchy manager.";
+                        break;
+                    }
+
+                    $node = $batchMgrIndex[$currCode];
+                    if (!$node['valid']) {
+                        $chainError = "Same-batch Reporting Manager '{$currCode}' failed validation or is outside your reporting hierarchy.";
+                        break;
+                    }
+
+                    if ($node['manager_id'] !== null) {
+                        if (!in_array((int)$node['manager_id'], $hrAllowedMgrIds, true)) {
+                            $chainError = "Same-batch Reporting Manager chain terminates outside your reporting hierarchy.";
+                        }
+                        break;
+                    }
+
+                    $currCode = $node['manager_code'];
+                    if ($currCode === '') {
+                        $chainError = 'Same-batch Reporting Manager chain does not terminate within your reporting hierarchy.';
+                        break;
+                    }
+                }
+
+                if ($chainError !== null) {
+                    $resRow['errors'][] = $chainError;
+                    if ($resRow['valid']) {
+                        $resRow['valid'] = false;
+                        $validCount--;
+                        $invalidCount++;
+                    }
+                }
+            }
+        }
+        unset($resRow);
+    }
+
+    return [
                     'excel_row' => $r['excel_row'],
                     'valid' => $r['valid'],
                     'errors' => $r['errors'],
@@ -1023,7 +1303,9 @@ Router::post('/api/employees/bulk-import', function() {
     }
 
     $ref = getBulkImportReferenceData($db, $isSuperAdmin);
-    $validation = validateBulkEmployeeRows($rawEntries, $ref, $isSuperAdmin, $canCreateLogins);
+    $hrScope = (function_exists('resolveHrAdminHierarchyScope') ? resolveHrAdminHierarchyScope($db, $caller) : null)
+        ?? (function_exists('resolveHrExecutiveHierarchyScope') ? resolveHrExecutiveHierarchyScope($db, $caller) : null);
+    $validation = validateBulkEmployeeRows($rawEntries, $ref, $isSuperAdmin, $canCreateLogins, $hrScope);
 
     $failedRows = [];
     $validRows = [];

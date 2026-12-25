@@ -34,6 +34,7 @@ export const ROLE_NAVIGATION = {
     { path: ROUTES.AUDIT_LOGS, label: 'Audit Logs', iconName: 'IconShield' },
     { path: ROUTES.SHIFTS, label: 'Shifts', iconName: 'IconClock' },
     { path: ROUTES.HOLIDAYS, label: 'Holidays', iconName: 'IconCalendar' },
+    { path: ROUTES.ATTENDANCE_SETTINGS, label: 'Attendance Settings', iconName: 'IconClock' },
     { path: ROUTES.SECURITY_SETTINGS, label: 'Security Settings', iconName: 'IconShield' },
   ],
   'HR Admin': [
@@ -69,6 +70,7 @@ export const ROLE_NAVIGATION = {
     { path: ROUTES.AUDIT_LOGS, label: 'Audit Logs', iconName: 'IconShield' },
     { path: ROUTES.SHIFTS, label: 'Shifts', iconName: 'IconClock' },
     { path: ROUTES.HOLIDAYS, label: 'Holidays', iconName: 'IconCalendar' },
+    { path: ROUTES.ATTENDANCE_SETTINGS, label: 'Attendance Settings', iconName: 'IconClock' },
     { path: ROUTES.SECURITY_SETTINGS, label: 'Security Settings', iconName: 'IconShield' },
   ],
   'HR Executive': [
@@ -86,6 +88,7 @@ export const ROLE_NAVIGATION = {
     { path: ROUTES.CANDIDATES, label: 'Candidates', iconName: 'IconUsers' },
     { path: ROUTES.INTERVIEWS, label: 'Interviews', iconName: 'IconCalendar' },
     { path: ROUTES.OFFER_LETTERS, label: 'Offer Letters', iconName: 'IconFileText' },
+    { path: ROUTES.ONBOARDING, label: 'Onboarding', iconName: 'IconUsers' },
     { path: ROUTES.TRAINING, label: 'Training', iconName: 'IconBook' },
     { path: ROUTES.REPORTS_PERFORMANCE, label: 'Performance Reports', iconName: 'IconTrendingUp' },
     { path: ROUTES.ASSETS, label: 'Assets', iconName: 'IconPackage' },

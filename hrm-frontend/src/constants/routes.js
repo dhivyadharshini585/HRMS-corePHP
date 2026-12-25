@@ -8,6 +8,7 @@ export const ROUTES = {
   CHANGE_PASSWORD: '/change-password',
   VERIFY_RECOVERY_EMAIL: '/verify-recovery-email',
   SECURITY_SETTINGS: '/settings/security',
+  ATTENDANCE_SETTINGS: '/settings/attendance',
   DASHBOARD: '/',
   EMPLOYEES: '/employees',
   EMPLOYEE_ME: '/employees/me',

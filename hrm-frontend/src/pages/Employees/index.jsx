@@ -315,7 +315,13 @@ export default function Employees() {
             </thead>
             <tbody>
               {employees.length === 0 ? (
-                <tr><td colSpan="7" style={{ textAlign: 'center' }}>No employees found.</td></tr>
+                <tr>
+                  <td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>
+                    {isManager && !isSuperOrHrAdmin && !isHrExecutive && !search && !departmentId && !designationId && !status
+                      ? 'No team members are currently assigned to your reporting hierarchy.'
+                      : 'No employees found.'}
+                  </td>
+                </tr>
               ) : (
                 employees.map(emp => (
                   <tr key={emp.id}>

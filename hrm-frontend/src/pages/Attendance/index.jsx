@@ -299,6 +299,8 @@ const Attendance = () => {
         return <span className="badge badge-danger">Rejected</span>;
       case 'Escalated':
         return <span className="badge badge-warning">Escalated to HR</span>;
+      case 'Stage Approved':
+        return <span className="badge badge-info">Awaiting Next Approval</span>;
       case 'Pending':
       default:
         return <span className="badge badge-info">Pending Review</span>;
@@ -691,6 +693,7 @@ const Attendance = () => {
                 >
                   <option value="">All Statuses</option>
                   <option value="Pending">Pending</option>
+                  <option value="Stage Approved">Stage Approved</option>
                   <option value="Escalated">Escalated</option>
                   <option value="Approved">Approved</option>
                   <option value="Rejected">Rejected</option>
@@ -800,8 +803,9 @@ const Attendance = () => {
                   onChange={(e) => setReviewerQueueStatusFilter(e.target.value)}
                   className="filter-select"
                 >
-                  <option value="">All Actionable (Pending & Escalated)</option>
+                  <option value="">All Actionable (Pending, Stage Approved & Escalated)</option>
                   <option value="Pending">Pending Only</option>
+                  <option value="Stage Approved">Awaiting Next Approval</option>
                   <option value="Escalated">Escalated Only</option>
                 </CustomSelect>
               </div>
@@ -881,6 +885,11 @@ const Attendance = () => {
                         </td>
                         <td>
                           {renderCorrectionStatusBadge(item.status)}
+                          {item.assigned_approver_name && (
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                              Approver: {item.assigned_approver_name}
+                            </div>
+                          )}
                         </td>
                         <td style={{ textAlign: 'right' }}>
                           {isSelf ? (

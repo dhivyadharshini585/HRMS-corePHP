@@ -1,0 +1,35 @@
+-- Migration: Create team_member_requests table for Team Member Requests (Requisition) workflow
+-- Derived from hrm-backend-core/routes_team_requests.php
+
+CREATE TABLE IF NOT EXISTS team_member_requests (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    request_code VARCHAR(32) NOT NULL,
+    manager_employee_id BIGINT UNSIGNED NOT NULL,
+    department_id BIGINT UNSIGNED NOT NULL,
+    designation_id BIGINT UNSIGNED NULL,
+    openings_count INT UNSIGNED NOT NULL DEFAULT 1,
+    employment_type ENUM('Full-time', 'Part-time', 'Contract', 'Internship') NOT NULL DEFAULT 'Full-time',
+    experience_level VARCHAR(50) NULL,
+    skills_required TEXT NULL,
+    salary_min DECIMAL(12, 2) NULL,
+    salary_max DECIMAL(12, 2) NULL,
+    business_justification TEXT NOT NULL,
+    urgency ENUM('Low', 'Medium', 'High', 'Critical') NOT NULL DEFAULT 'Medium',
+    status ENUM('Pending', 'Needs Information', 'Approved', 'Rejected', 'Cancelled') NOT NULL DEFAULT 'Pending',
+    clarification_notes TEXT NULL,
+    reviewed_by BIGINT UNSIGNED NULL,
+    reviewed_at TIMESTAMP NULL DEFAULT NULL,
+    reviewer_remarks TEXT NULL,
+    job_opening_id BIGINT UNSIGNED NULL,
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uniq_tmr_request_code (request_code),
+    KEY idx_tmr_manager_emp (manager_employee_id),
+    KEY idx_tmr_department (department_id),
+    KEY idx_tmr_status (status),
+    CONSTRAINT fk_tmr_manager_employee FOREIGN KEY (manager_employee_id) REFERENCES employees(id),
+    CONSTRAINT fk_tmr_department FOREIGN KEY (department_id) REFERENCES departments(id),
+    CONSTRAINT fk_tmr_designation FOREIGN KEY (designation_id) REFERENCES designations(id) ON DELETE SET NULL,
+    CONSTRAINT fk_tmr_reviewed_by FOREIGN KEY (reviewed_by) REFERENCES users(id) ON DELETE SET NULL,
+    CONSTRAINT fk_tmr_job_opening FOREIGN KEY (job_opening_id) REFERENCES job_openings(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

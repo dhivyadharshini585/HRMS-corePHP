@@ -7,6 +7,156 @@ require_once __DIR__ . '/core/Auth.php';
 // NOTIFICATIONS MODULE
 // ==========================================
 
+if (!function_exists('generateNotificationUuidV4')) {
+    function generateNotificationUuidV4(): string {
+        $bytes = random_bytes(16);
+        $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
+        $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
+    }
+}
+
+if (!function_exists('getNotificationEmployeeUserInfo')) {
+    function getNotificationEmployeeUserInfo(PDO $db, int $employeeId): ?array {
+        if ($employeeId <= 0) {
+            return null;
+        }
+        $stmt = $db->prepare("
+            SELECT e.id, e.user_id, e.first_name, e.last_name, e.manager_id
+            FROM employees e
+            WHERE e.id = :id AND e.deleted_at IS NULL
+            LIMIT 1
+        ");
+        $stmt->execute(['id' => $employeeId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
+    }
+}
+
+if (!function_exists('getNotificationUserIdsByRoles')) {
+    function getNotificationUserIdsByRoles(PDO $db, array $roleNames): array {
+        if (empty($roleNames)) {
+            return [];
+        }
+        $placeholders = implode(',', array_fill(0, count($roleNames), '?'));
+        $stmt = $db->prepare("
+            SELECT DISTINCT u.id
+            FROM users u
+            JOIN model_has_roles mhr
+              ON mhr.model_id = u.id
+             AND mhr.model_type = 'App\\\\Models\\\\User'
+            JOIN roles r ON r.id = mhr.role_id
+            WHERE r.name IN ($placeholders)
+        ");
+        $stmt->execute(array_values($roleNames));
+        return array_values(array_unique(array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN))));
+    }
+}
+
+if (!function_exists('createUserNotification')) {
+    function createUserNotification(
+        PDO $db,
+        int $userId,
+        string $type,
+        string $title,
+        string $message,
+        string $actionUrl = '/',
+        array $extraData = []
+    ): bool {
+        if ($userId <= 0) {
+            return false;
+        }
+
+        try {
+            $userCheck = $db->prepare("SELECT id FROM users WHERE id = :id LIMIT 1");
+            $userCheck->execute(['id' => $userId]);
+            if (!$userCheck->fetchColumn()) {
+                return false;
+            }
+
+            $payload = array_merge([
+                'title'      => $title,
+                'message'    => $message,
+                'action_url' => $actionUrl ?: '/',
+            ], $extraData);
+            $dataJson = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($dataJson === false) {
+                return false;
+            }
+
+            // Avoid duplicate unread notifications for the exact same event & recipient
+            $dupStmt = $db->prepare("
+                SELECT id
+                FROM notifications
+                WHERE notifiable_type = 'App\\\\Models\\\\User'
+                  AND notifiable_id = :user_id
+                  AND type = :type
+                  AND data = :data
+                  AND read_at IS NULL
+                LIMIT 1
+            ");
+            $dupStmt->execute([
+                'user_id' => $userId,
+                'type'    => $type,
+                'data'    => $dataJson,
+            ]);
+            if ($dupStmt->fetchColumn()) {
+                return true;
+            }
+
+            $ins = $db->prepare("
+                INSERT INTO notifications (
+                    id, type, notifiable_type, notifiable_id, data, read_at, created_at, updated_at
+                ) VALUES (
+                    :id, :type, 'App\\\\Models\\\\User', :user_id, :data, NULL, NOW(), NOW()
+                )
+            ");
+            $ins->execute([
+                'id'      => generateNotificationUuidV4(),
+                'type'    => $type,
+                'user_id' => $userId,
+                'data'    => $dataJson,
+            ]);
+
+            return true;
+        } catch (\Throwable $e) {
+            error_log('[Notification] Failed to create notification for user ' . $userId . ' (' . $type . '): ' . $e->getMessage());
+            return false;
+        }
+    }
+}
+
+if (!function_exists('notifyUsersByRoles')) {
+    function notifyUsersByRoles(
+        PDO $db,
+        array $roleNames,
+        string $type,
+        string $title,
+        string $message,
+        string $actionUrl = '/',
+        array $excludeUserIds = [],
+        array $extraData = []
+    ): int {
+        try {
+            $userIds = getNotificationUserIdsByRoles($db, $roleNames);
+            $excludeMap = array_flip(array_map('intval', $excludeUserIds));
+            $sent = 0;
+            foreach ($userIds as $uid) {
+                if (isset($excludeMap[$uid])) {
+                    continue;
+                }
+                if (createUserNotification($db, $uid, $type, $title, $message, $actionUrl, $extraData)) {
+                    $sent++;
+                }
+            }
+            return $sent;
+        } catch (\Throwable $e) {
+            error_log('[Notification] Failed role-based notification (' . $type . '): ' . $e->getMessage());
+            return 0;
+        }
+    }
+}
+
 /**
  * Helper to fetch unread notification count for a specific user
  */

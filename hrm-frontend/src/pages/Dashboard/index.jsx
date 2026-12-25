@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuthContext } from '../../context/AuthContext';
 import { ROUTES } from '../../constants/routes';
 import { Link } from 'react-router-dom';
 import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, LineChart, Line } from 'recharts';
-import { Users, UserPlus, CheckCircle, Calendar, Briefcase, ChevronRight, Activity, CalendarDays, PieChart as PieChartIcon, LayoutDashboard, Clock } from 'lucide-react';
+import { Users, UserPlus, CheckCircle, Calendar, UserX, Briefcase, ChevronRight, Activity, CalendarDays, PieChart as PieChartIcon, LayoutDashboard, Clock } from 'lucide-react';
 import api from '../../services/api';
 import './Dashboard.css';
 
@@ -31,38 +31,68 @@ export default function Dashboard() {
     year: 'numeric'
   });
 
+  const isFetchingRef = useRef(false);
+  const activeRequestIdRef = useRef(0);
+
   useEffect(() => {
     let isMounted = true;
+    let activeController = null;
+
     if (!canAccessDashboard) {
       setIsLoading(false);
       return () => { isMounted = false; };
     }
 
-    const fetchDashboardData = async () => {
+    const fetchDashboardData = async ({ silent = false } = {}) => {
+      if (isFetchingRef.current) return;
+      isFetchingRef.current = true;
+
+      const requestId = ++activeRequestIdRef.current;
+      const controller = new AbortController();
+      activeController = controller;
+
       try {
-        setIsLoading(true);
-        const res = await api.get('/dashboard/summary');
+        if (!silent) setIsLoading(true);
+        const res = await api.get('/dashboard/summary', { signal: controller.signal });
+        if (!isMounted || controller.signal.aborted || requestId !== activeRequestIdRef.current) {
+          return;
+        }
         const data = res.data || {};
 
-        if (isMounted) {
-          setDashboardData({
-            employees: Array.isArray(data.employees) ? data.employees : [],
-            attendance: data.attendance || null,
-            leaves: Array.isArray(data.leaves) ? data.leaves : [],
-            jobOpenings: Array.isArray(data.job_openings) ? data.job_openings : [],
-            auditLogs: Array.isArray(data.audit_logs) ? data.audit_logs : [],
-            departments: Array.isArray(data.departments) ? data.departments : []
-          });
-        }
+        setDashboardData({
+          employees: Array.isArray(data.employees) ? data.employees : [],
+          attendance: data.attendance || null,
+          leaves: Array.isArray(data.leaves) ? data.leaves : [],
+          jobOpenings: Array.isArray(data.job_openings) ? data.job_openings : [],
+          auditLogs: Array.isArray(data.audit_logs) ? data.audit_logs : [],
+          departments: Array.isArray(data.departments) ? data.departments : []
+        });
       } catch (error) {
+        if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED' || controller.signal.aborted) {
+          return;
+        }
         console.error("Failed to load dashboard data:", error);
       } finally {
-        if (isMounted) setIsLoading(false);
+        if (requestId === activeRequestIdRef.current) {
+          isFetchingRef.current = false;
+          if (isMounted) setIsLoading(false);
+        }
       }
     };
 
-    fetchDashboardData();
-    return () => { isMounted = false; };
+    fetchDashboardData({ silent: false });
+    const refreshInterval = setInterval(() => {
+      fetchDashboardData({ silent: true });
+    }, 5 * 60 * 1000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(refreshInterval);
+      if (activeController) {
+        activeController.abort();
+      }
+      isFetchingRef.current = false;
+    };
   }, [canAccessDashboard]);
 
   // Compute metrics from real data
@@ -78,9 +108,25 @@ export default function Dashboard() {
 
   // Attendance metrics
   const attendanceStats = dashboardData.attendance?.stats || { present: 0, leave: 0, absent: 0, remote: 0, total: totalEmployees };
+  const scheduleMeta = dashboardData.attendance?.schedule_meta || null;
   const presentCount = attendanceStats.present || 0;
   const leaveCount = attendanceStats.leave || 0;
+  const absentCount = attendanceStats.absent || 0;
   const presentRate = attendanceStats.total > 0 ? ((presentCount / attendanceStats.total) * 100).toFixed(1) : 0;
+
+  const getAbsentSubtitle = () => {
+    if (!scheduleMeta) return 'Expected working employees';
+    if (scheduleMeta.is_holiday) {
+      return scheduleMeta.holiday_name ? `Holiday: ${scheduleMeta.holiday_name}` : 'Company holiday';
+    }
+    if (!scheduleMeta.configured && (scheduleMeta.unconfigured_employees > 0 || scheduleMeta.expected_working === 0)) {
+      return 'Schedule not configured';
+    }
+    if (scheduleMeta.absent_cutoff_time) {
+      return `After ${String(scheduleMeta.absent_cutoff_time).slice(0, 5)} cutoff`;
+    }
+    return 'Expected working employees';
+  };
 
   // Job metrics
   const openPositions = Array.isArray(dashboardData.jobOpenings) ? dashboardData.jobOpenings.filter(job => job.status !== 'Closed').length : 0;
@@ -236,6 +282,18 @@ export default function Dashboard() {
             <div className="kpi-value">{isLoading ? '-' : leaveCount}</div>
             <div className="kpi-trend neutral">
               <span className="kpi-trend-text">Approved for today</span>
+            </div>
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-icon-wrapper">
+            <div className="kpi-icon" style={{ backgroundColor: '#FEF2F2', color: '#DC2626' }}><UserX size={20} /></div>
+          </div>
+          <div>
+            <div className="kpi-title">Absent Today</div>
+            <div className="kpi-value">{isLoading ? '-' : absentCount}</div>
+            <div className="kpi-trend neutral">
+              <span className="kpi-trend-text">{getAbsentSubtitle()}</span>
             </div>
           </div>
         </div>

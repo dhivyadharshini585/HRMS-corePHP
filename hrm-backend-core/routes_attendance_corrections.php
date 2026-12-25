@@ -30,6 +30,92 @@ function determineAttendanceStatusFromHours(float $hours): string {
     return ($hours >= 4.0) ? 'Present' : 'Half Day';
 }
 
+if (!function_exists('resolveAttendanceCorrectionChain')) {
+    /**
+     * Traverses employees.manager_id upward from $employeeId, stopping at the first HR Admin.
+     * Detects circular reporting hierarchies and missing/inactive managers.
+     *
+     * @return array{ok:bool, error?:string, chain?:array<int,array<string,mixed>>, has_hr_admin?:bool}
+     */
+    function resolveAttendanceCorrectionChain(PDO $db, int $employeeId, int $maxDepth = 20): array {
+        $empStmt = $db->prepare("
+            SELECT e.id, e.first_name, e.last_name, e.manager_id, e.user_id, e.deleted_at
+            FROM employees e
+            WHERE e.id = :id
+            LIMIT 1
+        ");
+        $roleStmt = $db->prepare("
+            SELECT r.name
+            FROM roles r
+            JOIN model_has_roles mhr ON mhr.role_id = r.id
+            WHERE mhr.model_id = :uid
+              AND mhr.model_type = 'App\\\\Models\\\\User'
+        ");
+
+        $empStmt->execute(['id' => $employeeId]);
+        $origin = $empStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$origin || !empty($origin['deleted_at'])) {
+            return ['ok' => false, 'error' => 'Employee record is missing or inactive.'];
+        }
+
+        if (empty($origin['manager_id'])) {
+            return ['ok' => true, 'chain' => [], 'has_hr_admin' => false];
+        }
+
+        $visited = [$employeeId => true];
+        $chain = [];
+        $hasHrAdmin = false;
+        $currMgrId = (int)$origin['manager_id'];
+
+        for ($depth = 0; $depth < $maxDepth && $currMgrId > 0; $depth++) {
+            if (isset($visited[$currMgrId])) {
+                return ['ok' => false, 'error' => 'Invalid reporting hierarchy: circular reporting relationship detected.'];
+            }
+            $visited[$currMgrId] = true;
+
+            $empStmt->execute(['id' => $currMgrId]);
+            $mgr = $empStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$mgr || !empty($mgr['deleted_at'])) {
+                return ['ok' => false, 'error' => 'Invalid reporting hierarchy: assigned reporting manager is missing or inactive.'];
+            }
+
+            $mgrRoles = [];
+            if (!empty($mgr['user_id'])) {
+                $roleStmt->execute(['uid' => (int)$mgr['user_id']]);
+                $mgrRoles = $roleStmt->fetchAll(PDO::FETCH_COLUMN);
+            }
+
+            $isSuperAdmin = in_array('Super Admin', $mgrRoles, true);
+            $isHrAdmin = in_array('HR Admin', $mgrRoles, true);
+
+            if ($isSuperAdmin && !$isHrAdmin) {
+                break;
+            }
+
+            $chain[] = [
+                'employee_id' => (int)$mgr['id'],
+                'user_id'     => !empty($mgr['user_id']) ? (int)$mgr['user_id'] : 0,
+                'name'        => trim(($mgr['first_name'] ?? '') . ' ' . ($mgr['last_name'] ?? '')),
+                'roles'       => $mgrRoles,
+                'is_hr_admin' => $isHrAdmin,
+            ];
+
+            if ($isHrAdmin) {
+                $hasHrAdmin = true;
+                break;
+            }
+
+            $currMgrId = !empty($mgr['manager_id']) ? (int)$mgr['manager_id'] : 0;
+        }
+
+        if (!empty($chain) && !$hasHrAdmin) {
+            return ['ok' => false, 'error' => 'No HR Admin found in your reporting hierarchy. Please contact HR.'];
+        }
+
+        return ['ok' => true, 'chain' => $chain, 'has_hr_admin' => $hasHrAdmin];
+    }
+}
+
 /**
  * POST /api/attendance/corrections
  * Submit a correction request for an authenticated employee's attendance record.
@@ -139,25 +225,35 @@ Router::post('/api/attendance/corrections', function() {
         return;
     }
 
+    $chainRes = resolveAttendanceCorrectionChain($db, (int)$empId);
+    if (!$chainRes['ok']) {
+        http_response_code(422);
+        echo json_encode(['error' => $chainRes['error']]);
+        return;
+    }
+    $approvalChain = $chainRes['chain'];
+    $firstApproverEmpId = !empty($approvalChain) ? (int)$approvalChain[0]['employee_id'] : null;
+
     // Execute atomic transaction: insert correction + initial history event
     $db->beginTransaction();
     try {
         $insertStmt = $db->prepare("
             INSERT INTO attendance_corrections (
-                attendance_id, employee_id, requested_check_in, requested_check_out,
+                attendance_id, employee_id, current_approver_id, requested_check_in, requested_check_out,
                 reason, evidence_details, status, created_at, updated_at
             ) VALUES (
-                :attendance_id, :employee_id, :req_check_in, :req_check_out,
+                :attendance_id, :employee_id, :current_approver_id, :req_check_in, :req_check_out,
                 :reason, :evidence_details, 'Pending', NOW(), NOW()
             )
         ");
         $insertStmt->execute([
-            'attendance_id'     => $attendanceId,
-            'employee_id'       => $empId,
-            'req_check_in'      => $reqCheckIn,
-            'req_check_out'     => $reqCheckOut,
-            'reason'            => $reason,
-            'evidence_details'  => $evidenceDetails
+            'attendance_id'       => $attendanceId,
+            'employee_id'         => $empId,
+            'current_approver_id' => $firstApproverEmpId,
+            'req_check_in'        => $reqCheckIn,
+            'req_check_out'       => $reqCheckOut,
+            'reason'              => $reason,
+            'evidence_details'    => $evidenceDetails
         ]);
         $correctionId = (int)$db->lastInsertId();
 
@@ -190,6 +286,35 @@ Router::post('/api/attendance/corrections', function() {
 
         $db->commit();
 
+        if (function_exists('getNotificationEmployeeUserInfo')) {
+            $empInfo = getNotificationEmployeeUserInfo($db, (int)$empId);
+            $empName = $empInfo ? trim($empInfo['first_name'] . ' ' . $empInfo['last_name']) : 'An employee';
+            $notifiedImmediateApprover = false;
+            if ($firstApproverEmpId !== null && !empty($approvalChain[0]['user_id']) && function_exists('createUserNotification')) {
+                $notifiedImmediateApprover = createUserNotification(
+                    $db,
+                    (int)$approvalChain[0]['user_id'],
+                    'attendance_correction_submitted',
+                    'New Attendance Correction Request',
+                    "{$empName} submitted an attendance correction request for {$attendanceRecord['attendance_date']}.",
+                    '/attendance',
+                    ['correction_id' => $correctionId]
+                );
+            }
+            if (!$notifiedImmediateApprover && function_exists('notifyUsersByRoles')) {
+                notifyUsersByRoles(
+                    $db,
+                    ['Super Admin'],
+                    'attendance_correction_submitted',
+                    'New Attendance Correction Request',
+                    "{$empName} submitted an attendance correction request for {$attendanceRecord['attendance_date']}.",
+                    '/attendance',
+                    [(int)$user['user_id']],
+                    ['correction_id' => $correctionId]
+                );
+            }
+        }
+
         http_response_code(201);
         echo json_encode([
             'message' => 'Attendance correction request submitted successfully.',
@@ -197,6 +322,7 @@ Router::post('/api/attendance/corrections', function() {
                 'id'                  => $correctionId,
                 'attendance_id'       => $attendanceId,
                 'employee_id'         => $empId,
+                'current_approver_id' => $firstApproverEmpId,
                 'requested_check_in'  => $reqCheckIn,
                 'requested_check_out' => $reqCheckOut,
                 'reason'              => $reason,
@@ -268,6 +394,8 @@ Router::get('/api/attendance/corrections/my', function() {
             ac.reason,
             ac.evidence_details,
             ac.status,
+            ac.current_approver_id,
+            CONCAT(curr_app.first_name, ' ', curr_app.last_name) AS assigned_approver_name,
             ac.escalated_to,
             ac.escalation_reason,
             ac.escalated_at,
@@ -277,6 +405,7 @@ Router::get('/api/attendance/corrections/my', function() {
             ac.created_at,
             ac.updated_at
         FROM attendance_corrections ac
+        LEFT JOIN employees curr_app ON ac.current_approver_id = curr_app.id
         LEFT JOIN attendances a ON ac.attendance_id = a.id
         WHERE ac.employee_id = :emp_id
     ";
@@ -366,9 +495,32 @@ Router::get('/api/attendance/corrections/pending', function() {
     $currentEmpId = $user['employee_id'] ?? null;
     $userRoles = $user['roles'] ?? [];
 
-    $isAuthorizedHR = !empty(array_intersect(['Super Admin', 'HR Admin', 'HR Executive'], $userRoles));
+    $isUnrestrictedHR = in_array('Super Admin', $userRoles, true) || (($user['role'] ?? '') === 'Super Admin');
+    $isScopedHrAdmin = !$isUnrestrictedHR && in_array('HR Admin', $userRoles, true);
+    $isScopedHrExec = !$isUnrestrictedHR && !$isScopedHrAdmin && in_array('HR Executive', $userRoles, true);
+    $isAuthorizedHR = $isUnrestrictedHR || $isScopedHrAdmin;
 
     $db = Database::getConnection();
+
+    $hrScope = null;
+    if ($isScopedHrAdmin) {
+        $hrScope = function_exists('resolveHrAdminHierarchyScope')
+            ? resolveHrAdminHierarchyScope($db, $user)
+            : ['is_hr_admin' => true, 'caller_emp_id' => 0, 'team_ids' => []];
+    }
+
+    $hrExecScope = null;
+    if ($isScopedHrExec) {
+        if (function_exists('resolveHrExecutiveHierarchyScope')) {
+            $hrExecScope = resolveHrExecutiveHierarchyScope($db, $user);
+        } else {
+            $hreEmpId = !empty($currentEmpId) ? (int)$currentEmpId : 0;
+            $hreTeam = ($hreEmpId > 0 && function_exists('getEmployeeDescendantIds'))
+                ? array_values(array_filter(array_unique(array_map('intval', getEmployeeDescendantIds($db, $hreEmpId))), fn($id) => $id !== $hreEmpId))
+                : [];
+            $hrExecScope = ['is_hr_executive' => true, 'caller_emp_id' => $hreEmpId, 'team_ids' => $hreTeam];
+        }
+    }
 
     $descendantIds = [];
     if ($currentEmpId !== null) {
@@ -376,18 +528,30 @@ Router::get('/api/attendance/corrections/pending', function() {
     }
     $isManager = !empty($descendantIds);
 
-    // Fail closed: Users who are neither authorized HR reviewers nor managers with direct/indirect reports
-    if (!$isAuthorizedHR && !$isManager) {
+    // Fail closed: Users who are neither authorized HR reviewers, scoped HR Executives, nor managers with direct/indirect reports
+    if (!$isAuthorizedHR && !$isScopedHrExec && !$isManager) {
         http_response_code(403);
         echo json_encode(['error' => 'Forbidden: You are not authorized to access the reviewer queue.']);
         return;
     }
 
+    if ($isScopedHrAdmin && ((int)($hrScope['caller_emp_id'] ?? 0) <= 0 || empty($hrScope['team_ids']))) {
+        echo json_encode(['data' => []]);
+        return;
+    }
+
+    if ($isScopedHrExec && ((int)($hrExecScope['caller_emp_id'] ?? 0) <= 0 || empty($hrExecScope['team_ids']))) {
+        echo json_encode(['data' => []]);
+        return;
+    }
+
     $statusFilter = isset($_GET['status']) ? trim($_GET['status']) : null;
-    $statusCondition = "q.status IN ('Pending', 'Escalated')";
+    $statusCondition = "q.status IN ('Pending', 'Stage Approved', 'Escalated')";
     if ($statusFilter !== null) {
         if ($statusFilter === 'Pending') {
             $statusCondition = "q.status = 'Pending'";
+        } elseif ($statusFilter === 'Stage Approved') {
+            $statusCondition = "q.status = 'Stage Approved'";
         } elseif ($statusFilter === 'Escalated') {
             if (!$isAuthorizedHR) {
                 // Non-HR reviewers cannot view escalated requests
@@ -409,42 +573,56 @@ Router::get('/api/attendance/corrections/pending', function() {
         $params['current_emp_id'] = $currentEmpId;
     }
 
+    $isSuperAdminQueue = in_array('Super Admin', $userRoles, true) || (($user['role'] ?? '') === 'Super Admin');
     $authCondition = "";
-    if ($isAuthorizedHR) {
-        // HR can review:
-        // 1. Any Escalated request
-        // 2. Pending request where employee has no manager (emp_manager_id IS NULL)
-        // 3. Pending request where employee is a manager (target_is_manager = 1)
-        $hrBranch = "(
-            q.status = 'Escalated' 
+    if ($isSuperAdminQueue) {
+        // Super Admin: organization-wide visibility across Pending, Stage Approved, Escalated
+        $authCondition = "(
+            q.status = 'Escalated'
+            OR q.status = 'Stage Approved'
             OR (q.status = 'Pending' AND (q.emp_manager_id IS NULL OR q.target_is_manager = 1))
+            OR (q.status = 'Pending' AND q.current_approver_id = " . (int)($currentEmpId ?? 0) . ")
         )";
-
-        if ($isManager && !empty($descendantIds)) {
-            // HR is also a reporting manager: can also review ordinary direct descendants in Pending
-            $placeholders = [];
-            foreach ($descendantIds as $idx => $dId) {
-                $pName = "desc_hr_{$idx}";
-                $placeholders[] = ":{$pName}";
-                $params[$pName] = $dId;
-            }
-            $inDesc = implode(',', $placeholders);
-            $hrBranch = "(
-                {$hrBranch} 
-                OR (q.status = 'Pending' AND q.employee_id IN ({$inDesc}) AND q.target_is_manager = 0)
-            )";
+    } elseif ($isScopedHrAdmin) {
+        // HR Admin (hierarchy-scoped): sees Escalated in subtree, or Pending/Stage Approved assigned to them
+        $hrPlaceholders = [];
+        foreach ($hrScope['team_ids'] as $idx => $hId) {
+            $pName = "hr_team_{$idx}";
+            $hrPlaceholders[] = ":{$pName}";
+            $params[$pName] = (int)$hId;
         }
-        $authCondition = $hrBranch;
+        $inHrTeam = implode(',', $hrPlaceholders);
+        $params['hr_curr_emp_id'] = (int)$hrScope['caller_emp_id'];
+        $authCondition = "(
+            q.employee_id IN ({$inHrTeam}) AND (
+                q.status = 'Escalated'
+                OR (q.status IN ('Pending', 'Stage Approved') AND q.current_approver_id = :hr_curr_emp_id)
+                OR (q.status = 'Pending' AND q.current_approver_id IS NULL AND q.target_is_manager = 1)
+            )
+        )";
+    } elseif ($isScopedHrExec) {
+        // HR Executive (hierarchy-scoped): sees Pending/Stage Approved assigned to them, or legacy unassigned Pending only as direct reporting manager
+        $hrePlaceholders = [];
+        foreach ($hrExecScope['team_ids'] as $idx => $hId) {
+            $pName = "hre_team_{$idx}";
+            $hrePlaceholders[] = ":{$pName}";
+            $params[$pName] = (int)$hId;
+        }
+        $inHreTeam = implode(',', $hrePlaceholders);
+        $params['hre_curr_emp_id'] = (int)$hrExecScope['caller_emp_id'];
+        $authCondition = "(
+            q.employee_id IN ({$inHreTeam}) AND (
+                (q.status IN ('Pending', 'Stage Approved') AND q.current_approver_id = :hre_curr_emp_id)
+                OR (q.status = 'Pending' AND q.current_approver_id IS NULL AND q.emp_manager_id = :hre_curr_emp_id AND q.target_is_manager = 0)
+            )
+        )";
     } else {
-        // Pure manager (non-HR): only Pending requests of non-manager reporting descendants
-        $placeholders = [];
-        foreach ($descendantIds as $idx => $dId) {
-            $pName = "desc_mgr_{$idx}";
-            $placeholders[] = ":{$pName}";
-            $params[$pName] = $dId;
-        }
-        $inDesc = implode(',', $placeholders);
-        $authCondition = "(q.status = 'Pending' AND q.employee_id IN ({$inDesc}) AND q.target_is_manager = 0)";
+        // Pure manager (non-HR): sees Pending / Stage Approved assigned to them (or direct Pending of non-manager reportees)
+        $params['mgr_curr_emp_id'] = (int)($currentEmpId ?? 0);
+        $authCondition = "(
+            (q.status IN ('Pending', 'Stage Approved') AND q.current_approver_id = :mgr_curr_emp_id)
+            OR (q.status = 'Pending' AND q.current_approver_id IS NULL AND q.emp_manager_id = :mgr_curr_emp_id AND q.target_is_manager = 0)
+        )";
     }
 
     $sql = "
@@ -453,6 +631,8 @@ Router::get('/api/attendance/corrections/pending', function() {
                 ac.id,
                 ac.attendance_id,
                 ac.employee_id,
+                ac.current_approver_id,
+                CONCAT(curr_app.first_name, ' ', curr_app.last_name) AS assigned_approver_name,
                 CONCAT(e.first_name, ' ', e.last_name) AS employee_name,
                 e.employee_code,
                 e.department_id,
@@ -494,6 +674,7 @@ Router::get('/api/attendance/corrections/pending', function() {
                 ac.updated_at
             FROM attendance_corrections ac
             JOIN employees e ON ac.employee_id = e.id
+            LEFT JOIN employees curr_app ON ac.current_approver_id = curr_app.id
             LEFT JOIN departments d ON e.department_id = d.id
             LEFT JOIN attendances a ON ac.attendance_id = a.id
         ) AS q
@@ -598,6 +779,8 @@ Router::get('/api/attendance/corrections/{id}', function($id) {
             ac.evidence_original_name,
             ac.evidence_details,
             ac.status,
+            ac.current_approver_id,
+            CONCAT(curr_app.first_name, ' ', curr_app.last_name) AS assigned_approver_name,
             ac.escalated_to,
             ac.escalation_reason,
             ac.escalated_by,
@@ -610,6 +793,7 @@ Router::get('/api/attendance/corrections/{id}', function($id) {
             ac.updated_at
         FROM attendance_corrections ac
         LEFT JOIN employees e ON ac.employee_id = e.id
+        LEFT JOIN employees curr_app ON ac.current_approver_id = curr_app.id
         LEFT JOIN attendances a ON ac.attendance_id = a.id
         WHERE ac.id = :id
         LIMIT 1
@@ -628,7 +812,34 @@ Router::get('/api/attendance/corrections/{id}', function($id) {
     // Authorization check
     $isOwner = ($currentEmpId !== null && (int)$currentEmpId === $targetEmpId);
 
-    $isAuthorizedHR = !empty(array_intersect(['Super Admin', 'HR Admin', 'HR Executive'], $userRoles));
+    $isUnrestrictedHR = in_array('Super Admin', $userRoles, true) || (($user['role'] ?? '') === 'Super Admin');
+    $isScopedHrAdmin = !$isUnrestrictedHR && in_array('HR Admin', $userRoles, true);
+    $isScopedHrExec = !$isUnrestrictedHR && !$isScopedHrAdmin && in_array('HR Executive', $userRoles, true);
+    $isAuthorizedHR = $isUnrestrictedHR;
+
+    if (!$isOwner && !$isAuthorizedHR && $isScopedHrAdmin) {
+        $hrScope = function_exists('resolveHrAdminHierarchyScope')
+            ? resolveHrAdminHierarchyScope($db, $user)
+            : ['is_hr_admin' => true, 'caller_emp_id' => 0, 'team_ids' => []];
+        $hrTeamIds = array_map('intval', $hrScope['team_ids'] ?? []);
+        if ((int)($hrScope['caller_emp_id'] ?? 0) > 0 && in_array($targetEmpId, $hrTeamIds, true)) {
+            $isAuthorizedHR = true;
+        }
+    } elseif (!$isOwner && !$isAuthorizedHR && $isScopedHrExec) {
+        if (function_exists('resolveHrExecutiveHierarchyScope')) {
+            $hrExecScope = resolveHrExecutiveHierarchyScope($db, $user);
+        } else {
+            $hreEmpId = !empty($currentEmpId) ? (int)$currentEmpId : 0;
+            $hreTeam = ($hreEmpId > 0 && function_exists('getEmployeeDescendantIds'))
+                ? array_values(array_filter(array_unique(array_map('intval', getEmployeeDescendantIds($db, $hreEmpId))), fn($id) => $id !== $hreEmpId))
+                : [];
+            $hrExecScope = ['is_hr_executive' => true, 'caller_emp_id' => $hreEmpId, 'team_ids' => $hreTeam];
+        }
+        $hrExecTeamIds = array_map('intval', $hrExecScope['team_ids'] ?? []);
+        if ((int)($hrExecScope['caller_emp_id'] ?? 0) > 0 && in_array($targetEmpId, $hrExecTeamIds, true)) {
+            $isAuthorizedHR = true;
+        }
+    }
 
     $isManager = false;
     if (!$isOwner && !$isAuthorizedHR && $currentEmpId !== null) {
@@ -786,7 +997,42 @@ Router::put('/api/attendance/corrections/{id}/approve', function($id) {
             return;
         }
 
-        $isAuthorizedHR = !empty(array_intersect(['Super Admin', 'HR Admin', 'HR Executive'], $userRoles));
+        $isUnrestrictedHR = in_array('Super Admin', $userRoles, true) || (($user['role'] ?? '') === 'Super Admin');
+        $isScopedHrAdmin = !$isUnrestrictedHR && in_array('HR Admin', $userRoles, true);
+        $isScopedHrExec = !$isUnrestrictedHR && !$isScopedHrAdmin && in_array('HR Executive', $userRoles, true);
+
+        if ($isScopedHrAdmin) {
+            $hrCheck = function_exists('authorizeHrAdminTargetEmployee')
+                ? authorizeHrAdminTargetEmployee($db, $user, $targetEmpId, false)
+                : ['ok' => false, 'status' => 403, 'message' => 'Forbidden: Employee is outside your reporting hierarchy.'];
+            if (!$hrCheck['ok']) {
+                $db->rollBack();
+                http_response_code(403);
+                echo json_encode(['error' => 'Forbidden: You are not authorized to approve attendance corrections outside your reporting hierarchy.']);
+                return;
+            }
+        } elseif ($isScopedHrExec) {
+            if (function_exists('authorizeHrExecutiveTargetEmployee')) {
+                $hrExecCheck = authorizeHrExecutiveTargetEmployee($db, $user, $targetEmpId, false);
+            } else {
+                $hreEmpId = !empty($currentEmpId) ? (int)$currentEmpId : 0;
+                $hreTeam = ($hreEmpId > 0 && function_exists('getEmployeeDescendantIds'))
+                    ? array_map('intval', getEmployeeDescendantIds($db, $hreEmpId))
+                    : [];
+                $hrExecCheck = ($hreEmpId > 0 && in_array($targetEmpId, $hreTeam, true))
+                    ? ['ok' => true]
+                    : ['ok' => false, 'status' => 403, 'message' => 'Forbidden: Employee is outside your reporting hierarchy.'];
+            }
+            if (!$hrExecCheck['ok']) {
+                $db->rollBack();
+                http_response_code(403);
+                echo json_encode(['error' => 'Forbidden: You are not authorized to approve attendance corrections outside your reporting hierarchy.']);
+                return;
+            }
+        }
+
+        $isSuperAdminUser = in_array('Super Admin', $userRoles, true) || (($user['role'] ?? '') === 'Super Admin');
+        $isAuthorizedHR = $isUnrestrictedHR || $isScopedHrAdmin;
 
         $isReportingManager = false;
         if ($currentEmpId !== null) {
@@ -797,23 +1043,41 @@ Router::put('/api/attendance/corrections/{id}/approve', function($id) {
         }
 
         $empMgrId = $correction['emp_manager_id'] ? (int)$correction['emp_manager_id'] : null;
+        $assignedApproverId = !empty($correction['current_approver_id']) ? (int)$correction['current_approver_id'] : null;
+        $isDirectReportingManager = ($currentEmpId !== null && $empMgrId !== null && $empMgrId === (int)$currentEmpId);
+        $isAssignedApprover = ($currentEmpId !== null && $assignedApproverId !== null && $assignedApproverId === (int)$currentEmpId);
 
-        // Authorization by Status
-        if ($currentStatus === 'Pending') {
+        // Authorization & Stage Resolution
+        $isIntermediateForward = false;
+        $nextStage = null;
+
+        if ($isSuperAdminUser && in_array($currentStatus, ['Pending', 'Stage Approved', 'Escalated'], true)) {
+            $actorType = 'hr';
+        } elseif ($currentStatus === 'Escalated') {
+            if (!$isAuthorizedHR) {
+                $db->rollBack();
+                http_response_code(403);
+                echo json_encode(['error' => 'Forbidden: Only authorized HR reviewers can approve escalated correction requests.']);
+                return;
+            }
+            $actorType = 'hr';
+        } elseif ($currentStatus === 'Pending' || $currentStatus === 'Stage Approved') {
             $canApprove = false;
             $actorType = null;
             $targetIsManager = !empty($correction['target_is_manager']);
 
-            if ($targetIsManager) {
-                // A manager's own request must be reviewed directly by authorized HR reviewers
-                // The manager's reporting manager cannot review it under ordinary manager workflow
+            if ($assignedApproverId !== null) {
+                if ($isAssignedApprover) {
+                    $canApprove = true;
+                    $actorType = $isAuthorizedHR ? 'hr' : 'manager';
+                }
+            } elseif ($targetIsManager) {
                 if ($isAuthorizedHR) {
                     $canApprove = true;
                     $actorType = 'hr';
                 }
             } else {
-                // Ordinary employee request: reporting manager first, or HR if employee has no manager
-                if ($isReportingManager) {
+                if ($isDirectReportingManager) {
                     $canApprove = true;
                     $actorType = 'manager';
                 } elseif ($isAuthorizedHR && $empMgrId === null) {
@@ -831,18 +1095,108 @@ Router::put('/api/attendance/corrections/{id}/approve', function($id) {
                 echo json_encode(['error' => $errorMsg]);
                 return;
             }
-        } elseif ($currentStatus === 'Escalated') {
-            if (!$isAuthorizedHR) {
-                $db->rollBack();
-                http_response_code(403);
-                echo json_encode(['error' => 'Forbidden: Only authorized HR reviewers can approve escalated correction requests.']);
-                return;
+
+            // Check if there is a next reporting stage before final HR Admin approval
+            if ($assignedApproverId !== null) {
+                $chainRes = resolveAttendanceCorrectionChain($db, $targetEmpId);
+                if ($chainRes['ok'] && !empty($chainRes['chain'])) {
+                    $chain = $chainRes['chain'];
+                    foreach ($chain as $idx => $stageNode) {
+                        if ((int)$stageNode['employee_id'] === (int)$currentEmpId) {
+                            if ($idx < count($chain) - 1 && empty($stageNode['is_hr_admin'])) {
+                                $isIntermediateForward = true;
+                                $nextStage = $chain[$idx + 1];
+                            }
+                            break;
+                        }
+                    }
+                }
             }
-            $actorType = 'hr';
         } else {
             $db->rollBack();
             http_response_code(409);
             echo json_encode(['error' => "Conflict: Request cannot be approved from status '{$currentStatus}'."]);
+            return;
+        }
+
+        if ($isIntermediateForward && $nextStage !== null) {
+            $mgrRemarks = $remarks ?: $correction['manager_remarks'];
+            $fwdStmt = $db->prepare("
+                UPDATE attendance_corrections
+                SET status = 'Stage Approved',
+                    current_approver_id = :next_approver_id,
+                    manager_remarks = :mgr_remarks,
+                    updated_at = NOW()
+                WHERE id = :id
+            ");
+            $fwdStmt->execute([
+                'next_approver_id' => (int)$nextStage['employee_id'],
+                'mgr_remarks'      => $mgrRemarks,
+                'id'               => (int)$id,
+            ]);
+
+            $fwdSnapshot = [
+                'actor_type'                 => $actorType,
+                'reviewer_role'              => $user['role'] ?? 'Reviewer',
+                'next_approver_employee_id'  => (int)$nextStage['employee_id'],
+                'next_approver_name'         => $nextStage['name'],
+            ];
+            $histStmt = $db->prepare("
+                INSERT INTO attendance_correction_history (
+                    correction_id, action, actor_user_id, actor_employee_id,
+                    from_status, to_status, remarks, snapshot_data, created_at
+                ) VALUES (
+                    :correction_id, 'stage_approved', :actor_user_id, :actor_employee_id,
+                    :from_status, 'Stage Approved', :remarks, :snapshot_data, NOW()
+                )
+            ");
+            $histStmt->execute([
+                'correction_id'     => (int)$id,
+                'actor_user_id'     => $user['user_id'],
+                'actor_employee_id' => $currentEmpId,
+                'from_status'       => $currentStatus,
+                'remarks'           => $remarks,
+                'snapshot_data'     => json_encode($fwdSnapshot, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            ]);
+
+            $db->commit();
+
+            $notifiedNextStage = false;
+            if (!empty($nextStage['user_id']) && function_exists('createUserNotification')) {
+                $notifiedNextStage = createUserNotification(
+                    $db,
+                    (int)$nextStage['user_id'],
+                    'attendance_correction_forwarded',
+                    'Attendance Correction Forwarded',
+                    'Attendance correction forwarded for next-level approval.',
+                    '/attendance',
+                    ['correction_id' => (int)$id]
+                );
+            }
+            if (!$notifiedNextStage && function_exists('notifyUsersByRoles')) {
+                notifyUsersByRoles(
+                    $db,
+                    ['Super Admin'],
+                    'attendance_correction_forwarded',
+                    'Attendance Correction Forwarded',
+                    'Attendance correction forwarded for next-level approval.',
+                    '/attendance',
+                    [(int)$user['user_id']],
+                    ['correction_id' => (int)$id]
+                );
+            }
+
+            http_response_code(200);
+            echo json_encode([
+                'message' => 'Attendance correction forwarded for next-level approval.',
+                'data' => [
+                    'id'                     => (int)$id,
+                    'status'                 => 'Stage Approved',
+                    'current_approver_id'    => (int)$nextStage['employee_id'],
+                    'assigned_approver_name' => $nextStage['name'],
+                    'is_final'               => false,
+                ],
+            ]);
             return;
         }
 
@@ -904,6 +1258,7 @@ Router::put('/api/attendance/corrections/{id}/approve', function($id) {
         $corrUpdate = $db->prepare("
             UPDATE attendance_corrections
             SET status = 'Approved',
+                current_approver_id = NULL,
                 approved_check_out = :approved_check_out,
                 manager_remarks = :mgr_remarks,
                 hr_remarks = :hr_remarks,
@@ -960,6 +1315,21 @@ Router::put('/api/attendance/corrections/{id}/approve', function($id) {
         ]);
 
         $db->commit();
+
+        if (function_exists('getNotificationEmployeeUserInfo') && function_exists('createUserNotification')) {
+            $empInfo = getNotificationEmployeeUserInfo($db, (int)$correction['employee_id']);
+            if ($empInfo && !empty($empInfo['user_id'])) {
+                createUserNotification(
+                    $db,
+                    (int)$empInfo['user_id'],
+                    'attendance_correction_approved',
+                    'Attendance Correction Approved',
+                    'Attendance correction approved.',
+                    '/attendance',
+                    ['correction_id' => (int)$id]
+                );
+            }
+        }
 
         http_response_code(200);
         echo json_encode([
@@ -1074,7 +1444,42 @@ Router::put('/api/attendance/corrections/{id}/reject', function($id) {
             return;
         }
 
-        $isAuthorizedHR = !empty(array_intersect(['Super Admin', 'HR Admin', 'HR Executive'], $userRoles));
+        $isUnrestrictedHR = in_array('Super Admin', $userRoles, true) || (($user['role'] ?? '') === 'Super Admin');
+        $isScopedHrAdmin = !$isUnrestrictedHR && in_array('HR Admin', $userRoles, true);
+        $isScopedHrExec = !$isUnrestrictedHR && !$isScopedHrAdmin && in_array('HR Executive', $userRoles, true);
+
+        if ($isScopedHrAdmin) {
+            $hrCheck = function_exists('authorizeHrAdminTargetEmployee')
+                ? authorizeHrAdminTargetEmployee($db, $user, $targetEmpId, false)
+                : ['ok' => false, 'status' => 403, 'message' => 'Forbidden: Employee is outside your reporting hierarchy.'];
+            if (!$hrCheck['ok']) {
+                $db->rollBack();
+                http_response_code(403);
+                echo json_encode(['error' => 'Forbidden: You are not authorized to reject attendance corrections outside your reporting hierarchy.']);
+                return;
+            }
+        } elseif ($isScopedHrExec) {
+            if (function_exists('authorizeHrExecutiveTargetEmployee')) {
+                $hrExecCheck = authorizeHrExecutiveTargetEmployee($db, $user, $targetEmpId, false);
+            } else {
+                $hreEmpId = !empty($currentEmpId) ? (int)$currentEmpId : 0;
+                $hreTeam = ($hreEmpId > 0 && function_exists('getEmployeeDescendantIds'))
+                    ? array_map('intval', getEmployeeDescendantIds($db, $hreEmpId))
+                    : [];
+                $hrExecCheck = ($hreEmpId > 0 && in_array($targetEmpId, $hreTeam, true))
+                    ? ['ok' => true]
+                    : ['ok' => false, 'status' => 403, 'message' => 'Forbidden: Employee is outside your reporting hierarchy.'];
+            }
+            if (!$hrExecCheck['ok']) {
+                $db->rollBack();
+                http_response_code(403);
+                echo json_encode(['error' => 'Forbidden: You are not authorized to reject attendance corrections outside your reporting hierarchy.']);
+                return;
+            }
+        }
+
+        $isSuperAdminUser = in_array('Super Admin', $userRoles, true) || (($user['role'] ?? '') === 'Super Admin');
+        $isAuthorizedHR = $isUnrestrictedHR || $isScopedHrAdmin;
 
         $isReportingManager = false;
         if ($currentEmpId !== null) {
@@ -1085,23 +1490,38 @@ Router::put('/api/attendance/corrections/{id}/reject', function($id) {
         }
 
         $empMgrId = $correction['emp_manager_id'] ? (int)$correction['emp_manager_id'] : null;
+        $assignedApproverId = !empty($correction['current_approver_id']) ? (int)$correction['current_approver_id'] : null;
+        $isDirectReportingManager = ($currentEmpId !== null && $empMgrId !== null && $empMgrId === (int)$currentEmpId);
+        $isAssignedApprover = ($currentEmpId !== null && $assignedApproverId !== null && $assignedApproverId === (int)$currentEmpId);
 
         // Authorization by Status
-        if ($currentStatus === 'Pending') {
+        if ($isSuperAdminUser && in_array($currentStatus, ['Pending', 'Stage Approved', 'Escalated'], true)) {
+            $actorType = 'hr';
+        } elseif ($currentStatus === 'Escalated') {
+            if (!$isAuthorizedHR) {
+                $db->rollBack();
+                http_response_code(403);
+                echo json_encode(['error' => 'Forbidden: Only authorized HR reviewers can reject escalated correction requests.']);
+                return;
+            }
+            $actorType = 'hr';
+        } elseif ($currentStatus === 'Pending' || $currentStatus === 'Stage Approved') {
             $canReject = false;
             $actorType = null;
             $targetIsManager = !empty($correction['target_is_manager']);
 
-            if ($targetIsManager) {
-                // A manager's own request must be reviewed directly by authorized HR reviewers
-                // The manager's reporting manager cannot review it under ordinary manager workflow
+            if ($assignedApproverId !== null) {
+                if ($isAssignedApprover) {
+                    $canReject = true;
+                    $actorType = $isAuthorizedHR ? 'hr' : 'manager';
+                }
+            } elseif ($targetIsManager) {
                 if ($isAuthorizedHR) {
                     $canReject = true;
                     $actorType = 'hr';
                 }
             } else {
-                // Ordinary employee request: reporting manager first, or HR if employee has no manager
-                if ($isReportingManager) {
+                if ($isDirectReportingManager) {
                     $canReject = true;
                     $actorType = 'manager';
                 } elseif ($isAuthorizedHR && $empMgrId === null) {
@@ -1119,14 +1539,6 @@ Router::put('/api/attendance/corrections/{id}/reject', function($id) {
                 echo json_encode(['error' => $errorMsg]);
                 return;
             }
-        } elseif ($currentStatus === 'Escalated') {
-            if (!$isAuthorizedHR) {
-                $db->rollBack();
-                http_response_code(403);
-                echo json_encode(['error' => 'Forbidden: Only authorized HR reviewers can reject escalated correction requests.']);
-                return;
-            }
-            $actorType = 'hr';
         } else {
             $db->rollBack();
             http_response_code(409);
@@ -1141,6 +1553,7 @@ Router::put('/api/attendance/corrections/{id}/reject', function($id) {
         $corrUpdate = $db->prepare("
             UPDATE attendance_corrections
             SET status = 'Rejected',
+                current_approver_id = NULL,
                 manager_remarks = :mgr_remarks,
                 hr_remarks = :hr_remarks,
                 reviewed_by = :reviewed_by,
@@ -1181,6 +1594,21 @@ Router::put('/api/attendance/corrections/{id}/reject', function($id) {
         ]);
 
         $db->commit();
+
+        if (function_exists('getNotificationEmployeeUserInfo') && function_exists('createUserNotification')) {
+            $empInfo = getNotificationEmployeeUserInfo($db, (int)$correction['employee_id']);
+            if ($empInfo && !empty($empInfo['user_id'])) {
+                createUserNotification(
+                    $db,
+                    (int)$empInfo['user_id'],
+                    'attendance_correction_rejected',
+                    'Attendance Correction Rejected',
+                    'Attendance correction rejected.',
+                    '/attendance',
+                    ['correction_id' => (int)$id]
+                );
+            }
+        }
 
         http_response_code(200);
         echo json_encode([
@@ -1335,10 +1763,22 @@ Router::put('/api/attendance/corrections/{id}/escalate', function($id) {
             return;
         }
 
+        $chainRes = resolveAttendanceCorrectionChain($db, $targetEmpId);
+        $escalatedHrAdminEmpId = null;
+        $escalatedHrAdminUserId = null;
+        if ($chainRes['ok'] && !empty($chainRes['chain'])) {
+            $lastNode = end($chainRes['chain']);
+            if (!empty($lastNode['is_hr_admin'])) {
+                $escalatedHrAdminEmpId = (int)$lastNode['employee_id'];
+                $escalatedHrAdminUserId = !empty($lastNode['user_id']) ? (int)$lastNode['user_id'] : null;
+            }
+        }
+
         // 1. Update attendance_corrections table
         $corrUpdate = $db->prepare("
             UPDATE attendance_corrections
             SET status = 'Escalated',
+                current_approver_id = :current_approver_id,
                 escalated_to = :escalated_to,
                 escalation_reason = :reason,
                 escalated_by = :escalated_by,
@@ -1348,11 +1788,12 @@ Router::put('/api/attendance/corrections/{id}/escalate', function($id) {
             WHERE id = :id
         ");
         $corrUpdate->execute([
-            'escalated_to'     => $escalatedTo,
-            'reason'           => $reason,
-            'escalated_by'     => $user['user_id'],
-            'manager_remarks'  => $reason,
-            'id'               => (int)$id
+            'current_approver_id' => $escalatedHrAdminEmpId,
+            'escalated_to'        => $escalatedTo,
+            'reason'              => $reason,
+            'escalated_by'        => $user['user_id'],
+            'manager_remarks'     => $reason,
+            'id'                  => (int)$id
         ]);
 
         // 2. Insert audit history event
@@ -1380,6 +1821,33 @@ Router::put('/api/attendance/corrections/{id}/escalate', function($id) {
         ]);
 
         $db->commit();
+
+        $targetEmpInfo = function_exists('getNotificationEmployeeUserInfo')
+            ? getNotificationEmployeeUserInfo($db, (int)$targetEmpId)
+            : null;
+        $targetName = $targetEmpInfo ? trim($targetEmpInfo['first_name'] . ' ' . $targetEmpInfo['last_name']) : 'An employee';
+        if ($escalatedHrAdminUserId && function_exists('createUserNotification')) {
+            createUserNotification(
+                $db,
+                $escalatedHrAdminUserId,
+                'attendance_correction_escalated',
+                'Attendance Correction Escalated',
+                "Attendance correction #{$id} for {$targetName} has been escalated to HR for review.",
+                '/attendance',
+                ['correction_id' => (int)$id]
+            );
+        } elseif (function_exists('notifyUsersByRoles')) {
+            notifyUsersByRoles(
+                $db,
+                ['Super Admin'],
+                'attendance_correction_escalated',
+                'Attendance Correction Escalated',
+                "Attendance correction #{$id} for {$targetName} has been escalated to HR for review.",
+                '/attendance',
+                [(int)$user['user_id']],
+                ['correction_id' => (int)$id]
+            );
+        }
 
         http_response_code(200);
         echo json_encode([

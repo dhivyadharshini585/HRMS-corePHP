@@ -91,10 +91,12 @@ const Candidates = () => {
   const [screeningError, setScreeningError] = useState('');
   const [isScreening, setIsScreening] = useState(false);
   const [screeningCandidate, setScreeningCandidate] = useState(null);
+  const [aiScreeningResult, setAiScreeningResult] = useState(null);
 
   const handleAIScreen = async (candidate) => {
     if (isScreening) return;
     setScreeningCandidate(candidate);
+    setAiScreeningResult(null);
     setIsScreening(true);
     setIsScreeningModalOpen(true);
     setScreeningProgress(0);
@@ -125,9 +127,13 @@ const Candidates = () => {
       setTimeout(() => {
         setIsScreening(false);
         setIsScreeningModalOpen(false);
-        setSuccessMessage(
-          `Resume Screened! Match Score: ${res.score}% — Skills: ${res.skills}${res.summary ? ` (${res.summary})` : ''}`
-        );
+        setAiScreeningResult({
+          candidateName: `${candidate.first_name || ''} ${candidate.last_name || ''}`.trim() || 'Candidate',
+          score: res.score ?? 0,
+          skills: res.skills || '',
+          summary: res.summary || 'No summary provided.',
+          timestamp: Date.now(),
+        });
         
         // Update local state directly so UI reflects immediately
         if (viewingCandidate && viewingCandidate.id === candidate.id) {
@@ -645,6 +651,26 @@ const Candidates = () => {
       {/* Messages */}
       <AlertBanner type="error" message={error} onClose={() => setError('')} />
       <AlertBanner type="success" message={successMessage} onClose={() => setSuccessMessage('')} />
+      {aiScreeningResult && (
+        <AlertBanner
+          type="success"
+          autoDismiss={false}
+          triggerKey={aiScreeningResult.timestamp}
+          title={`AI Screening Completed — ${aiScreeningResult.candidateName}`}
+          message={`Match Score: ${aiScreeningResult.score}%`}
+          onClose={() => setAiScreeningResult(null)}
+          style={{ marginBottom: '1rem' }}
+        >
+          <div style={{ marginTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.875rem', lineHeight: 1.5, whiteSpace: 'normal', wordBreak: 'break-word' }}>
+            <div>
+              <strong>Extracted Skills:</strong> {aiScreeningResult.skills || 'None specified'}
+            </div>
+            <div>
+              <strong>Summary:</strong> {aiScreeningResult.summary}
+            </div>
+          </div>
+        </AlertBanner>
+      )}
 
       {/* Stats Summary Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '1rem', marginBottom: '1.5rem' }}>
@@ -1509,15 +1535,17 @@ const Candidates = () => {
                 <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 600, color: '#12345A', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                   <span>✨</span> AI Analysis
                 </h4>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => handleAIScreen(viewingCandidate)}
-                  disabled={isScreening}
-                  style={{ padding: '0.2rem 0.6rem', fontSize: '0.75rem', backgroundColor: isScreening ? '#CBD5E1' : '#12345A', borderColor: isScreening ? '#94A3B8' : '#0D2745', color: 'white', cursor: isScreening ? 'not-allowed' : 'pointer', borderRadius: '4px', border: '1px solid' }}
-                >
-                  {viewingCandidate.ai_match_score !== null && viewingCandidate.ai_match_score !== undefined ? '↻ Re-Screen' : '✨ Screen Now'}
-                </button>
+                {canUpdate && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => handleAIScreen(viewingCandidate)}
+                    disabled={isScreening}
+                    style={{ padding: '0.2rem 0.6rem', fontSize: '0.75rem', backgroundColor: isScreening ? '#CBD5E1' : '#12345A', borderColor: isScreening ? '#94A3B8' : '#0D2745', color: 'white', cursor: isScreening ? 'not-allowed' : 'pointer', borderRadius: '4px', border: '1px solid' }}
+                  >
+                    {viewingCandidate.ai_match_score !== null && viewingCandidate.ai_match_score !== undefined ? '↻ Re-Screen' : '✨ Screen Now'}
+                  </button>
+                )}
               </div>
 
               {viewingCandidate.ai_match_score !== null && viewingCandidate.ai_match_score !== undefined ? (
@@ -1779,15 +1807,17 @@ const Candidates = () => {
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => handleAIScreen(resumeCandidate)}
-                      disabled={isScreening}
-                      style={{ padding: '0.35rem 0.75rem', fontSize: '0.8rem', backgroundColor: isScreening ? '#CBD5E1' : '#12345A', borderColor: isScreening ? '#94A3B8' : '#0D2745', color: 'white', cursor: isScreening ? 'not-allowed' : 'pointer' }}
-                    >
-                      ✨ AI Screen
-                    </button>
+                    {canUpdate && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => handleAIScreen(resumeCandidate)}
+                        disabled={isScreening}
+                        style={{ padding: '0.35rem 0.75rem', fontSize: '0.8rem', backgroundColor: isScreening ? '#CBD5E1' : '#12345A', borderColor: isScreening ? '#94A3B8' : '#0D2745', color: 'white', cursor: isScreening ? 'not-allowed' : 'pointer' }}
+                      >
+                        ✨ AI Screen
+                      </button>
+                    )}
                     <button
                       type="button"
                       id="btn-resume-modal-download"
