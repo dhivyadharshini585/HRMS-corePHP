@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
-import { getSalaryStructures, createSalaryStructure, deleteSalaryStructure } from '../../services/payrollService';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { getSalaryStructures, getSalaryStructure, createSalaryStructure, updateSalaryStructure, deleteSalaryStructure } from '../../services/payrollService';
 import { getEmployees } from '../../services/employeeService';
-import { IconCheck, IconTrash, IconLayers, IconPlus, IconEye, IconX } from '../../components/common/Icons';
+import { IconCheck, IconTrash, IconLayers, IconPlus, IconEye, IconX, IconSearch } from '../../components/common/Icons';
 import CustomSelect from '../../components/common/CustomSelect';
 import AlertBanner from '../../components/common/AlertBanner';
 import { useNotification } from '../../hooks/useNotification';
@@ -9,6 +9,58 @@ import { useNotification } from '../../hooks/useNotification';
 // Helper for dynamic initials
 const getInitials = (firstName, lastName) => {
   return `${firstName?.charAt(0) || ''}${lastName?.charAt(0) || ''}`.toUpperCase();
+};
+
+const isBasicComponentName = (name) => {
+  const lower = (name || '').trim().toLowerCase();
+  return lower === 'basic' || lower === 'basic salary' || lower.includes('basic');
+};
+
+const round2 = (num) => Math.round((Number(num) + Number.EPSILON) * 100) / 100;
+
+const formatJoiningDate = (rawDate) => {
+  if (!rawDate) return '—';
+  const datePart = String(rawDate).split('T')[0];
+  const match = datePart.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (match) return `${match[3]}-${match[2]}-${match[1]}`;
+  return datePart;
+};
+
+const formatEmployeeLabel = (emp) => {
+  if (!emp) return '';
+  const name = `${emp.first_name || ''} ${emp.last_name || ''}`.trim();
+  return emp.employee_code ? `${name} — ${emp.employee_code}` : name;
+};
+
+const calculateBreakdownTotals = (components) => {
+  if (!Array.isArray(components) || components.length === 0) {
+    return { earnings: 0, deductions: 0, net: 0, basicAmount: 0 };
+  }
+
+  const basicComponent = components.find(
+    (c) => (c.calculation_type || 'fixed') !== 'percentage' && isBasicComponentName(c.name)
+  );
+  const basicAmount = basicComponent ? round2(parseFloat(basicComponent.amount) || 0) : 0;
+
+  let earnings = 0;
+  let deductions = 0;
+
+  components.forEach((c) => {
+    const rawAmount = parseFloat(c.amount) || 0;
+    const val = (c.calculation_type || 'fixed') === 'percentage'
+      ? round2((rawAmount / 100) * basicAmount)
+      : round2(rawAmount);
+
+    if (c.type === 'Earning') earnings = round2(earnings + val);
+    else if (c.type === 'Deduction') deductions = round2(deductions + val);
+  });
+
+  return {
+    earnings,
+    deductions,
+    net: round2(earnings - deductions),
+    basicAmount,
+  };
 };
 
 export default function SalaryStructures() {
@@ -20,8 +72,12 @@ export default function SalaryStructures() {
 
   // Modal State
   const [showModal, setShowModal] = useState(false);
+  const [editingId, setEditingId] = useState(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState(null);
+  const [employeeSearch, setEmployeeSearch] = useState('');
+  const [employeeDropdownOpen, setEmployeeDropdownOpen] = useState(false);
+  const employeeSelectorRef = useRef(null);
   const [formData, setFormData] = useState({
     employee_id: '',
     effective_from: new Date().toISOString().split('T')[0],
@@ -30,6 +86,16 @@ export default function SalaryStructures() {
       { id: Date.now(), name: 'Basic', type: 'Earning', calculation_type: 'fixed', amount: '' }
     ]
   });
+
+  useEffect(() => {
+    const handleClickOutside = (event) => {
+      if (employeeSelectorRef.current && !employeeSelectorRef.current.contains(event.target)) {
+        setEmployeeDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   useEffect(() => {
     fetchStructures();
@@ -73,12 +139,56 @@ export default function SalaryStructures() {
   };
 
   const handleAddStructure = () => {
+    setEditingId(null);
+    setFormError(null);
+    setEmployeeSearch('');
+    setEmployeeDropdownOpen(false);
+    setFormData({
+      employee_id: '',
+      effective_from: new Date().toISOString().split('T')[0],
+      status: 'Active',
+      components: [
+        { id: Date.now(), name: 'Basic', type: 'Earning', calculation_type: 'fixed', amount: '' }
+      ]
+    });
     setShowModal(true);
+  };
+
+  const handleEditStructure = async (structure) => {
+    setFormError(null);
+    setEmployeeDropdownOpen(false);
+    try {
+      const res = await getSalaryStructure(structure.id);
+      const detail = res?.data?.data || res?.data || structure;
+      const empMatch = employees.find((e) => String(e.id) === String(detail.employee_id));
+      setEditingId(detail.id);
+      setEmployeeSearch(empMatch ? formatEmployeeLabel(empMatch) : formatEmployeeLabel(structure.employee));
+      setFormData({
+        employee_id: String(detail.employee_id || ''),
+        effective_from: detail.effective_from ? String(detail.effective_from).split('T')[0] : '',
+        status: detail.status || 'Active',
+        components: (detail.components || []).length > 0
+          ? detail.components.map((c, idx) => ({
+              id: c.id || Date.now() + idx,
+              name: c.name || '',
+              type: c.type || 'Earning',
+              calculation_type: c.calculation_type || 'fixed',
+              amount: c.amount !== undefined && c.amount !== null ? String(c.amount) : '',
+            }))
+          : [{ id: Date.now(), name: 'Basic', type: 'Earning', calculation_type: 'fixed', amount: '' }],
+      });
+      setShowModal(true);
+    } catch (err) {
+      notify.error(err.response?.data?.message || 'Failed to load salary structure details');
+    }
   };
 
   const handleCloseModal = () => {
     setShowModal(false);
+    setEditingId(null);
     setFormError(null);
+    setEmployeeSearch('');
+    setEmployeeDropdownOpen(false);
     setFormData({
       employee_id: '',
       effective_from: new Date().toISOString().split('T')[0],
@@ -115,27 +225,30 @@ export default function SalaryStructures() {
     }));
   };
 
-  const calculateFormTotals = () => {
-    const basicComponent = formData.components.find(c => c.name.toLowerCase() === 'basic' && c.calculation_type === 'fixed');
-    const basicAmount = basicComponent ? parseFloat(basicComponent.amount) || 0 : 0;
+  const calculateFormTotals = () => calculateBreakdownTotals(formData.components);
 
-    let earnings = 0;
-    let deductions = 0;
+  const selectedEmployee = useMemo(
+    () => employees.find((emp) => String(emp.id) === String(formData.employee_id)) || null,
+    [employees, formData.employee_id]
+  );
 
-    formData.components.forEach(c => {
-      let val = 0;
-      const rawAmount = parseFloat(c.amount) || 0;
-      if (c.calculation_type === 'percentage') {
-        val = (rawAmount / 100) * basicAmount;
-      } else {
-        val = rawAmount;
-      }
-
-      if (c.type === 'Earning') earnings += val;
-      else if (c.type === 'Deduction') deductions += val;
+  const filteredEmployees = useMemo(() => {
+    const q = employeeSearch.trim().toLowerCase();
+    if (!q) return employees;
+    return employees.filter((emp) => {
+      const first = (emp.first_name || '').toLowerCase();
+      const last = (emp.last_name || '').toLowerCase();
+      const full = `${first} ${last}`.trim();
+      const code = (emp.employee_code || '').toLowerCase();
+      const label = `${full} — ${code}`;
+      return first.includes(q) || last.includes(q) || full.includes(q) || code.includes(q) || label.includes(q);
     });
+  }, [employees, employeeSearch]);
 
-    return { earnings, deductions, net: earnings - deductions };
+  const handleSelectEmployee = (emp) => {
+    setFormData((prev) => ({ ...prev, employee_id: String(emp.id) }));
+    setEmployeeSearch(formatEmployeeLabel(emp));
+    setEmployeeDropdownOpen(false);
   };
 
   const handleSubmit = async (e) => {
@@ -146,31 +259,56 @@ export default function SalaryStructures() {
     if (!formData.effective_from) return setFormError('Effective From date is required.');
     if (formData.components.length === 0) return setFormError('At least one salary component is required.');
 
-    for (let c of formData.components) {
+    let hasPercentage = false;
+    let hasFixedBasic = false;
+
+    for (const c of formData.components) {
       if (!c.name.trim()) return setFormError('Component name is required for all components.');
       if (c.amount === '' || isNaN(parseFloat(c.amount)) || parseFloat(c.amount) < 0) {
         return setFormError(`Valid amount is required for component: ${c.name || 'Unnamed'}`);
       }
+      const calcType = c.calculation_type || 'fixed';
+      const numAmount = parseFloat(c.amount);
+      if (calcType === 'percentage') {
+        if (isBasicComponentName(c.name)) {
+          return setFormError('Basic Salary component cannot use percentage calculation.');
+        }
+        if (numAmount > 100) {
+          return setFormError(`Percentage for ${c.name} must be between 0 and 100.`);
+        }
+        hasPercentage = true;
+      } else if (isBasicComponentName(c.name)) {
+        hasFixedBasic = true;
+      }
+    }
+
+    if (hasPercentage && !hasFixedBasic) {
+      return setFormError('A fixed Basic Salary component is required when using percentage-based components.');
     }
 
     setSaving(true);
     try {
       const payload = {
-        employee_id: formData.employee_id,
         effective_from: formData.effective_from,
         status: formData.status,
         components: formData.components.map(({ id, ...rest }) => ({
           ...rest,
-          amount: parseFloat(rest.amount),
+          amount: round2(parseFloat(rest.amount)),
           percentage_basis: rest.calculation_type === 'percentage' ? 'Basic' : null
         }))
       };
 
-      await createSalaryStructure(payload);
+      if (editingId) {
+        await updateSalaryStructure(editingId, payload);
+        notify.success('Salary structure updated.');
+      } else {
+        await createSalaryStructure({ ...payload, employee_id: formData.employee_id });
+        notify.success('Salary structure created.');
+      }
       handleCloseModal();
       fetchStructures();
     } catch (err) {
-      setFormError(err.response?.data?.message || err.response?.data?.error || 'Failed to create salary structure.');
+      setFormError(err.response?.data?.message || err.response?.data?.error || 'Failed to save salary structure.');
     } finally {
       setSaving(false);
     }
@@ -192,36 +330,7 @@ export default function SalaryStructures() {
     return date.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' });
   };
 
-  const calculateTotals = (components) => {
-    if (!components) return { earnings: 0, deductions: 0, net: 0, basicAmount: 0 };
-    
-    // Find fixed basic to use as basis for percentage
-    const basicComponent = components.find(c => c.name.toLowerCase().includes('basic') && c.calculation_type !== 'percentage');
-    const basicAmount = basicComponent ? parseFloat(basicComponent.amount) : 0;
-
-    let totalEarning = 0;
-    let totalDeduction = 0;
-
-    components.forEach(c => {
-      let val = 0;
-      if (c.calculation_type === 'percentage') {
-        const percentage = parseFloat(c.amount);
-        val = (percentage / 100) * basicAmount;
-      } else {
-        val = parseFloat(c.amount);
-      }
-      
-      if (c.type === 'Earning') totalEarning += val;
-      else if (c.type === 'Deduction') totalDeduction += val;
-    });
-
-    return {
-      earnings: totalEarning,
-      deductions: totalDeduction,
-      net: totalEarning - totalDeduction,
-      basicAmount
-    };
-  };
+  const calculateTotals = (components) => calculateBreakdownTotals(components);
 
   if (loading) {
     return (
@@ -330,6 +439,13 @@ export default function SalaryStructures() {
                             style={{ padding: '0.35rem 0.75rem', fontSize: '0.75rem' }}
                           >
                             <IconEye width="14" height="14" /> {isExpanded ? 'Hide Components' : 'View Components'}
+                          </button>
+                          <button 
+                            onClick={() => handleEditStructure(s)} 
+                            className="btn-secondary"
+                            style={{ padding: '0.35rem 0.75rem', fontSize: '0.75rem' }}
+                          >
+                            Edit
                           </button>
                           <button 
                             onClick={() => handleDelete(s.id)} 
@@ -443,37 +559,130 @@ export default function SalaryStructures() {
         )}
       </div>
 
-      {/* Add Structure Modal */}
+      {/* Full-Screen Add / Edit Structure Modal */}
       {showModal && (
-        <div className="modal-overlay">
-          <div className="modal-card" style={{ maxWidth: '800px' }}>
-            <div className="modal-header">
-              <h3>Add Salary Structure</h3>
+        <div className="modal-overlay" style={{ padding: 0 }}>
+          <div
+            className="modal-card"
+            data-testid="salary-structure-fullscreen-modal"
+            style={{
+              width: '100vw',
+              maxWidth: '100vw',
+              height: '100vh',
+              maxHeight: '100vh',
+              borderRadius: 0,
+              margin: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden'
+            }}
+          >
+            <div className="modal-header" style={{ flexShrink: 0 }}>
+              <h3>{editingId ? 'Edit Salary Structure' : 'Add Salary Structure'}</h3>
               <button onClick={handleCloseModal} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)' }}>
                 <IconX width="20" height="20" />
               </button>
             </div>
-            <div className="modal-body">
+            <div className="modal-body" style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden' }}>
               <AlertBanner
                 type="error"
                 message={formError}
                 onClose={() => setFormError(null)}
               />
               <form onSubmit={handleSubmit} id="add-structure-form">
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-4)', marginBottom: 'var(--space-6)' }}>
-                  <div className="filter-group">
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 'var(--space-4)', marginBottom: 'var(--space-4)' }}>
+                  <div className="filter-group" ref={employeeSelectorRef} style={{ position: 'relative' }}>
                     <label className="filter-label">Employee *</label>
-                    <CustomSelect 
-                      className="filter-select"
-                      value={formData.employee_id}
-                      onChange={(e) => setFormData({...formData, employee_id: e.target.value})}
-                      required
-                    >
-                      <option value="">Select Employee</option>
-                      {employees.map(emp => (
-                        <option key={emp.id} value={emp.id}>{emp.first_name} {emp.last_name}</option>
-                      ))}
-                    </CustomSelect>
+                    {editingId ? (
+                      <input
+                        type="text"
+                        className="filter-input"
+                        value={selectedEmployee ? formatEmployeeLabel(selectedEmployee) : employeeSearch}
+                        disabled
+                        readOnly
+                        style={{ backgroundColor: 'var(--bg-surface-hover)', cursor: 'not-allowed' }}
+                      />
+                    ) : (
+                      <>
+                        <div style={{ position: 'relative' }}>
+                          <input
+                            type="text"
+                            className="filter-input"
+                            placeholder="Search by employee name or code..."
+                            value={employeeSearch}
+                            onFocus={() => setEmployeeDropdownOpen(true)}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setEmployeeSearch(val);
+                              setEmployeeDropdownOpen(true);
+                              if (formData.employee_id) {
+                                setFormData((prev) => ({ ...prev, employee_id: '' }));
+                              }
+                            }}
+                            style={{ paddingRight: '2rem', width: '100%' }}
+                            aria-label="Search Employee"
+                          />
+                          <IconSearch
+                            width="15"
+                            height="15"
+                            style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }}
+                          />
+                        </div>
+                        {employeeDropdownOpen && (
+                          <div
+                            role="listbox"
+                            aria-label="Employee Search Results"
+                            style={{
+                              position: 'absolute',
+                              top: '100%',
+                              left: 0,
+                              right: 0,
+                              zIndex: 50,
+                              backgroundColor: '#FFFFFF',
+                              border: '1px solid var(--border-color, #DCE6EC)',
+                              borderRadius: '8px',
+                              boxShadow: '0 8px 20px rgba(18, 52, 90, 0.14)',
+                              maxHeight: '220px',
+                              overflowY: 'auto',
+                              marginTop: '4px'
+                            }}
+                          >
+                            {filteredEmployees.length === 0 ? (
+                              <div style={{ padding: '0.6rem 0.75rem', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                                No matching employees found.
+                              </div>
+                            ) : (
+                              filteredEmployees.map((emp) => {
+                                const isSelected = String(emp.id) === String(formData.employee_id);
+                                return (
+                                  <button
+                                    key={emp.id}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isSelected}
+                                    onClick={() => handleSelectEmployee(emp)}
+                                    style={{
+                                      display: 'block',
+                                      width: '100%',
+                                      textAlign: 'left',
+                                      padding: '0.55rem 0.75rem',
+                                      border: 'none',
+                                      background: isSelected ? '#ECFDF5' : 'transparent',
+                                      color: 'var(--text-primary)',
+                                      cursor: 'pointer',
+                                      fontSize: '0.875rem',
+                                      fontWeight: isSelected ? '600' : '400'
+                                    }}
+                                  >
+                                    {formatEmployeeLabel(emp)}
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
                   <div className="filter-group">
                     <label className="filter-label">Effective From *</label>
@@ -498,6 +707,48 @@ export default function SalaryStructures() {
                   </div>
                 </div>
 
+                {/* Employee Information Auto-Population */}
+                {selectedEmployee && (
+                  <div
+                    data-testid="employee-info-panel"
+                    style={{
+                      marginBottom: 'var(--space-6)',
+                      padding: 'var(--space-4)',
+                      backgroundColor: 'var(--bg-surface-hover)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: 'var(--radius-md)'
+                    }}
+                  >
+                    <h4 style={{ fontWeight: '600', color: 'var(--text-primary)', marginBottom: 'var(--space-3)', fontSize: '0.95rem' }}>
+                      Employee Information
+                    </h4>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 'var(--space-4)' }}>
+                      <div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Date of Joining</div>
+                        <div style={{ fontWeight: '500', color: 'var(--text-primary)' }}>{formatJoiningDate(selectedEmployee.date_of_joining)}</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Department</div>
+                        <div style={{ fontWeight: '500', color: 'var(--text-primary)' }}>{selectedEmployee.department?.name || '—'}</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Designation</div>
+                        <div style={{ fontWeight: '500', color: 'var(--text-primary)' }}>{selectedEmployee.designation?.title || selectedEmployee.designation?.name || '—'}</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Employee Code</div>
+                        <div style={{ fontWeight: '500', color: 'var(--text-primary)' }}>{selectedEmployee.employee_code || '—'}</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Reporting Manager</div>
+                        <div style={{ fontWeight: '500', color: 'var(--text-primary)' }}>
+                          {selectedEmployee.manager ? formatEmployeeLabel(selectedEmployee.manager) : '—'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div style={{ marginBottom: 'var(--space-4)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <h4 style={{ fontWeight: '600', color: 'var(--text-primary)' }}>Salary Components</h4>
                   <button type="button" onClick={handleAddComponent} className="btn-secondary" style={{ padding: '0.25rem 0.75rem' }}>
@@ -505,11 +756,11 @@ export default function SalaryStructures() {
                   </button>
                 </div>
 
-                <div className="table-container" style={{ marginBottom: 'var(--space-4)' }}>
+                <div className="table-container" style={{ marginBottom: 'var(--space-4)', overflowX: 'auto' }}>
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Name</th>
+                        <th>Components</th>
                         <th>Type</th>
                         <th>Calculation</th>
                         <th>Amount/Percentage</th>
@@ -608,12 +859,12 @@ export default function SalaryStructures() {
                 </div>
               </form>
             </div>
-            <div className="modal-footer">
+            <div className="modal-footer" style={{ flexShrink: 0 }}>
               <button onClick={handleCloseModal} className="btn-secondary" disabled={saving}>
                 Cancel
               </button>
               <button type="submit" form="add-structure-form" className="btn-primary" disabled={saving}>
-                {saving ? 'Saving...' : 'Save Structure'}
+                {saving ? 'Saving...' : (editingId ? 'Update Structure' : 'Save Structure')}
               </button>
             </div>
           </div>

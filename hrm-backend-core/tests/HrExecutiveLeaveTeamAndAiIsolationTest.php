@@ -84,6 +84,13 @@ $subDb = new PDO(
 require_once $cfg["bridgeFile"];
 TestConnectionBridge::injectAndVerify($subDb, $cfg["db"]);
 chdir($cfg["backendDir"]);
+require_once $cfg["backendDir"] . "/core/Router.php";
+if (($_SERVER["REQUEST_URI"] ?? "") === "/api/_test_ai_ctx") {
+    Router::get("/api/_test_ai_ctx", function() use ($subDb) {
+        $u = Auth::user();
+        echo json_encode(buildRoleScopedAssistantContext($subDb, $u));
+    });
+}
 require_once $cfg["backendDir"] . "/index.php";
 ';
 file_put_contents($routerScript, $routerCode);
@@ -155,10 +162,17 @@ $createdTeamReqs = [];
 $createdDeptId = null;
 $createdDesigId = null;
 $createdLeaveTypeId = null;
+$createdDashPermId = null;
+$grantedHrAdminDash = false;
+$createdShiftIds = [];
+$createdExcEmpIds = [];
+$createdHolidayIds = [];
+$createdRotIds = [];
+$createdAttIds = [];
 
 try {
     $roleIds = [];
-    foreach (['Super Admin', 'HR Admin', 'HR Executive', 'Manager', 'Employee'] as $rName) {
+    foreach (['Super Admin', 'HR Admin', 'HR Executive', 'Manager', 'Employee', 'Finance/Payroll Admin'] as $rName) {
         $stmt = $db->prepare("SELECT id FROM roles WHERE name = ? LIMIT 1");
         $stmt->execute([$rName]);
         $rId = $stmt->fetchColumn();
@@ -547,26 +561,655 @@ try {
         && isset($ctxHreA['my_today_attendance'])
         && isset($ctxHreA['my_leave_balances'])
         && isset($ctxHreA['my_leave_requests_summary'])
+        && !empty($ctxHreA['hierarchy_scope_note'])
         && !isset($ctxHreA['organization_leave_summary'])
         && (int)($ctxHreA['employees_summary']['total_active_roster'] ?? -1) === 4
+        && (int)($ctxHreA['employees_summary']['total_employees'] ?? -1) === 4
+        && (int)($ctxHreA['employees_summary']['direct_reportees_count'] ?? -1) === 2
+        && (int)($ctxHreA['employees_summary']['indirect_reportees_count'] ?? -1) === 2
         && isset($ctxHreA['hierarchy_leave_summary'])
         && isset($ctxHreA['recruitment_summary'])
-        && isset($ctxHreA['restricted_modules']['organization_dashboard_and_attendance_summary']),
-        '6a. AI context for HR Exec A contains reportee-only summaries (4 reportees) + self-service, no org leave summary'
+        && isset($ctxHreA['restricted_modules']['organization_wide_attendance_and_dashboard']),
+        '6a. AI context for HR Exec A contains reportee-only summaries (4 total: 2 direct, 2 indirect) + self-service, no org leave summary'
     );
 
     assertTrue(
         (int)($ctxZero['employees_summary']['total_active_roster'] ?? -1) === 0
+        && (int)($ctxZero['employees_summary']['total_employees'] ?? -1) === 0
+        && (int)($ctxZero['employees_summary']['direct_reportees_count'] ?? -1) === 0
+        && (int)($ctxZero['employees_summary']['indirect_reportees_count'] ?? -1) === 0
         && (int)($ctxUnl['employees_summary']['total_active_roster'] ?? -1) === 0
+        && (int)($ctxZero['hierarchy_attendance_today']['absent_today'] ?? -1) === 0
+        && (int)($ctxUnl['hierarchy_attendance_today']['absent_today'] ?? -1) === 0
         && (int)($ctxZero['hierarchy_leave_summary']['approved_on_leave_today'] ?? -1) === 0
         && (int)($ctxUnl['hierarchy_leave_summary']['approved_on_leave_today'] ?? -1) === 0,
         '6b. Zero-reportee & unlinked HR Exec AI context returns zeroed hierarchy summaries'
+    );
+
+    // 6c. New Joinees Today & Last 30 Days AI Context (Super Admin, HR Admin, HR Exec, Manager/Employee/Payroll)
+    if (!function_exists('resolveHrAdminHierarchyScope')) {
+        function resolveHrAdminHierarchyScope(PDO $db, array $caller): ?array {
+            $scope = resolveRoleHierarchyScope($db, $caller, 'HR Admin', ['Super Admin']);
+            return $scope ? ['is_hr_admin' => true, 'caller_emp_id' => $scope['caller_emp_id'], 'team_ids' => $scope['team_ids']] : null;
+        }
+    }
+
+    $todayStr = date('Y-m-d');
+    $yesterdayStr = date('Y-m-d', strtotime('-1 day', strtotime($todayStr)));
+    $tomorrowStr = date('Y-m-d', strtotime('+1 day', strtotime($todayStr)));
+    $day30Str = date('Y-m-d', strtotime('-30 days', strtotime($todayStr)));
+    $day31Str = date('Y-m-d', strtotime('-31 days', strtotime($todayStr)));
+
+    $baselineTodayCount = (int)$db->query("SELECT COUNT(*) FROM employees WHERE deleted_at IS NULL AND date_of_joining = " . $db->quote($todayStr))->fetchColumn();
+    $baseline30Count = (int)$db->query("SELECT COUNT(*) FROM employees WHERE deleted_at IS NULL AND date_of_joining BETWEEN " . $db->quote($day30Str) . " AND " . $db->quote($todayStr))->fetchColumn();
+
+    $ctxSaZeroCheck = buildRoleScopedAssistantContext($db, [
+        'user_id' => $superAdmin['uid'], 'employee_id' => $superAdmin['eid'], 'role' => 'Super Admin', 'roles' => ['Super Admin'],
+    ]);
+    assertTrue(
+        is_int($ctxSaZeroCheck['employees_summary']['new_joinees_today'] ?? null)
+        && $ctxSaZeroCheck['employees_summary']['new_joinees_today'] === $baselineTodayCount
+        && is_int($ctxSaZeroCheck['employees_summary']['new_joinees_last_30_days'] ?? null)
+        && $ctxSaZeroCheck['employees_summary']['new_joinees_last_30_days'] === $baseline30Count,
+        '6c0. Super Admin AI context returns exact integer baseline new_joinees_today & new_joinees_last_30_days (0 when none)'
+    );
+
+    // Ensure dashboard.view permission exists for HR Admin test
+    $dashPermId = (int)$db->query("SELECT id FROM permissions WHERE name = 'dashboard.view' LIMIT 1")->fetchColumn();
+    if ($dashPermId <= 0) {
+        $db->prepare("INSERT INTO permissions (name, guard_name, created_at, updated_at) VALUES ('dashboard.view', 'web', NOW(), NOW())")->execute();
+        $dashPermId = (int)$db->lastInsertId();
+        $createdDashPermId = $dashPermId;
+    }
+    $hasHraDash = $db->prepare("SELECT 1 FROM role_has_permissions WHERE permission_id = ? AND role_id = ? LIMIT 1");
+    $hasHraDash->execute([$dashPermId, $roleIds['HR Admin']]);
+    if (!$hasHraDash->fetchColumn()) {
+        $db->prepare("INSERT INTO role_has_permissions (permission_id, role_id) VALUES (?, ?)")->execute([$dashPermId, $roleIds['HR Admin']]);
+        $grantedHrAdminDash = true;
+    }
+
+    $ctxHraBefore = buildRoleScopedAssistantContext($db, [
+        'user_id' => $hrAdminA['uid'], 'employee_id' => $hrAdminA['eid'], 'role' => 'HR Admin', 'roles' => ['HR Admin'],
+    ]);
+    $hraBaseToday = (int)($ctxHraBefore['employees_summary']['new_joinees_today'] ?? -1);
+    $hraBase30 = (int)($ctxHraBefore['employees_summary']['new_joinees_last_30_days'] ?? -1);
+
+    $ctxHreBefore = buildRoleScopedAssistantContext($db, [
+        'user_id' => $hrExecA['uid'], 'employee_id' => $hrExecA['eid'], 'role' => 'HR Executive', 'roles' => ['HR Executive'],
+    ]);
+    $hreBaseToday = (int)($ctxHreBefore['employees_summary']['new_joinees_today'] ?? -1);
+    $hreBase30 = (int)($ctxHreBefore['employees_summary']['new_joinees_last_30_days'] ?? -1);
+
+    $mkJoiner = function (string $tag, ?int $mgrId, string $doj, ?string $deletedAt = null) use ($db, $createdDeptId, $desigId, $suffix, &$createdEmps): int {
+        $code = "J{$tag}_" . substr($suffix, -4);
+        $email = strtolower("joiner_{$tag}_{$suffix}") . '@pearlotest.local';
+        $db->prepare("
+            INSERT INTO employees (
+                employee_code, first_name, last_name, email,
+                department_id, designation_id, manager_id,
+                employment_status, date_of_joining, deleted_at, created_at, updated_at
+            ) VALUES (?, 'Joiner', ?, ?, ?, ?, ?, 'Active', ?, ?, NOW(), NOW())
+        ")->execute([$code, $tag, $email, $createdDeptId, $desigId, $mgrId, $doj, $deletedAt]);
+        $eid = (int)$db->lastInsertId();
+        $createdEmps[] = $eid;
+        return $eid;
+    };
+
+    // Hierarchy A joiners
+    $mkJoiner('A_TODAY', $mgrA1['eid'], $todayStr);
+    $mkJoiner('A_YEST', $mgrA1['eid'], $yesterdayStr);
+    $mkJoiner('A_TOM', $mgrA1['eid'], $tomorrowStr);
+    $mkJoiner('A_D30', $mgrA1['eid'], $day30Str);
+    $mkJoiner('A_D31', $mgrA1['eid'], $day31Str);
+    $mkJoiner('A_DEL', $mgrA1['eid'], $todayStr, date('Y-m-d H:i:s'));
+    // Hierarchy B joiner today (outside HR Admin A & HR Exec A)
+    $mkJoiner('B_TODAY', $mgrB1['eid'], $todayStr);
+
+    $ctxSa = buildRoleScopedAssistantContext($db, [
+        'user_id' => $superAdmin['uid'], 'employee_id' => $superAdmin['eid'], 'role' => 'Super Admin', 'roles' => ['Super Admin'],
+    ]);
+    assertTrue(
+        ($ctxSa['employees_summary']['new_joinees_today'] ?? -1) === ($baselineTodayCount + 2)
+        && ($ctxSa['employees_summary']['new_joinees_last_30_days'] ?? -1) === ($baseline30Count + 4),
+        '6c1. Super Admin AI context counts org-wide today (+2) and inclusive 30d (+4), excluding yesterday/tomorrow/31d/soft-deleted'
+    );
+
+    $ctxHra = buildRoleScopedAssistantContext($db, [
+        'user_id' => $hrAdminA['uid'], 'employee_id' => $hrAdminA['eid'], 'role' => 'HR Admin', 'roles' => ['HR Admin'],
+    ]);
+    $ctxHraUnl = buildRoleScopedAssistantContext($db, [
+        'user_id' => $hrAdminA['uid'], 'employee_id' => 0, 'role' => 'HR Admin', 'roles' => ['HR Admin'],
+    ]);
+    assertTrue(
+        ($ctxHra['employees_summary']['new_joinees_today'] ?? -1) === ($hraBaseToday + 1)
+        && ($ctxHra['employees_summary']['new_joinees_last_30_days'] ?? -1) === ($hraBase30 + 3)
+        && ($ctxHraUnl['employees_summary']['new_joinees_today'] ?? -1) === 0
+        && ($ctxHraUnl['employees_summary']['new_joinees_last_30_days'] ?? -1) === 0,
+        '6d. HR Admin AI context counts hierarchy-only new_joinees_today (+1) & 30d (+3), excludes B, and unlinked returns 0'
+    );
+
+    // HR Executive A (reportees include A_TODAY, A_YEST, A_D30, excludes B_TODAY)
+    $ctxHreAfter = buildRoleScopedAssistantContext($db, [
+        'user_id' => $hrExecA['uid'], 'employee_id' => $hrExecA['eid'], 'role' => 'HR Executive', 'roles' => ['HR Executive'],
+    ]);
+    $ctxHreZeroAfter = buildRoleScopedAssistantContext($db, [
+        'user_id' => $zeroHrExec['uid'], 'employee_id' => $zeroHrExec['eid'], 'role' => 'HR Executive', 'roles' => ['HR Executive'],
+    ]);
+    assertTrue(
+        ($ctxHreAfter['employees_summary']['new_joinees_today'] ?? -1) === ($hreBaseToday + 1)
+        && ($ctxHreAfter['employees_summary']['new_joinees_last_30_days'] ?? -1) === ($hreBase30 + 3)
+        && ($ctxHreZeroAfter['employees_summary']['new_joinees_today'] ?? -1) === 0
+        && ($ctxHreZeroAfter['employees_summary']['new_joinees_last_30_days'] ?? -1) === 0,
+        '6e. HR Exec A AI context counts reportee-only new_joinees_today (+1) & 30d (+3), excludes B, zero-reportee returns 0'
+    );
+
+    // Manager, Employee, Finance/Payroll Admin must NOT receive organization-wide new_joinees_today
+    $ctxMgr = buildRoleScopedAssistantContext($db, [
+        'user_id' => $mgrA1['uid'], 'employee_id' => $mgrA1['eid'], 'role' => 'Manager', 'roles' => ['Manager'],
+    ]);
+    $ctxEmp = buildRoleScopedAssistantContext($db, [
+        'user_id' => $directEmpA['uid'], 'employee_id' => $directEmpA['eid'], 'role' => 'Employee', 'roles' => ['Employee'],
+    ]);
+    $ctxPay = buildRoleScopedAssistantContext($db, [
+        'user_id' => $directEmpA['uid'], 'employee_id' => $directEmpA['eid'], 'role' => 'Finance/Payroll Admin', 'roles' => ['Finance/Payroll Admin'],
+    ]);
+    assertTrue(
+        ($ctxMgr['employees_summary']['new_joinees_today'] ?? -1) === 3
+        && ($ctxMgr['employees_summary']['new_joinees_today'] ?? 0) < ($ctxSa['employees_summary']['new_joinees_today'] ?? 0)
+        && !isset($ctxEmp['employees_summary']['new_joinees_today'])
+        && !isset($ctxPay['employees_summary']['new_joinees_today']),
+        '6f. Manager receives reportee-only new_joinees_today (not org-wide), while Employee and Finance/Payroll Admin receive none'
+    );
+
+    // 6g. HR Admin AI absent_today reuses calculateScopedAttendanceSummary() & respects cutoff/leave/weekly-off/holiday/isolation
+    $todayDow = (int)date('w', strtotime($todayStr));
+    $nonTodayDowJson = json_encode([($todayDow + 1) % 7]);
+    $db->prepare("INSERT INTO shifts (name, start_time, end_time, weekly_off_days, absent_cutoff_time, is_active, created_at, updated_at) VALUES (?, '09:00:00', '18:00:00', ?, '00:00:01', 1, NOW(), NOW())")
+        ->execute(["PastCut_$suffix", $nonTodayDowJson]);
+    $pastShiftId = (int)$db->lastInsertId();
+    $createdShiftIds[] = $pastShiftId;
+
+    $db->prepare("INSERT INTO shifts (name, start_time, end_time, weekly_off_days, absent_cutoff_time, is_active, created_at, updated_at) VALUES (?, '09:00:00', '18:00:00', ?, '23:59:59', 1, NOW(), NOW())")
+        ->execute(["BefCut_$suffix", $nonTodayDowJson]);
+    $beforeShiftId = (int)$db->lastInsertId();
+    $createdShiftIds[] = $beforeShiftId;
+
+    // Assign shifts:
+    // - directEmpA: past cutoff, no punch, no leave -> ABSENT
+    // - hrAdminA: past cutoff, no punch, no leave -> self is ALSO absent, must NOT inflate hierarchy absent_today
+    // - mgrA1: before cutoff -> NOT absent (before_cutoff)
+    // - zeroHrExec: past cutoff + weekly-off exception today -> NOT absent (weekly_off)
+    // - indMgrA: past cutoff + approved leave today -> NOT absent (leave)
+    // - empB1: past cutoff in HR Admin B hierarchy -> EXCLUDED from HR Admin A
+    $db->prepare("UPDATE employees SET shift_id = ? WHERE id IN (?, ?, ?, ?, ?)")->execute([$pastShiftId, $hrAdminA['eid'], $directEmpA['eid'], $zeroHrExec['eid'], $indMgrA['eid'], $empB1['eid']]);
+    $db->prepare("UPDATE employees SET shift_id = ? WHERE id = ?")->execute([$beforeShiftId, $mgrA1['eid']]);
+
+    $db->prepare("INSERT INTO employee_weekly_off_exceptions (employee_id, weekly_off_days, reason, created_at, updated_at) VALUES (?, ?, 'Test WO', NOW(), NOW())")
+        ->execute([$zeroHrExec['eid'], json_encode([$todayDow])]);
+    $createdExcEmpIds[] = $zeroHrExec['eid'];
+
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 'Test Leave', 'Approved', NOW(), NOW())")
+        ->execute([$indMgrA['eid'], $leaveTypeId, $todayStr, $todayStr]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+
+    // Additional employees under mgrA1 to test:
+    // - rotationEmp: assigned beforeShiftId, active rotation to pastShiftId -> Absent until punched -> Present
+    // - inactiveEmp: pastShiftId, Inactive status -> excluded
+    // - unconfigEmp: no shift & no company default -> unconfigured_schedule, not Absent
+    $rotationEmp = $mkUser('ROTA', 'Employee', $mgrA1['eid']);
+    $inactiveEmp = $mkUser('INAA', 'Employee', $mgrA1['eid']);
+    $db->prepare("UPDATE employees SET employment_status = 'Inactive', shift_id = ? WHERE id = ?")->execute([$pastShiftId, $inactiveEmp['eid']]);
+    $db->prepare("UPDATE employees SET shift_id = ? WHERE id = ?")->execute([$beforeShiftId, $rotationEmp['eid']]);
+    $db->prepare("INSERT INTO employee_shift_rotations (employee_id, shift_id, start_date, end_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'Active', NOW(), NOW())")
+        ->execute([$rotationEmp['eid'], $pastShiftId, $todayStr, $todayStr]);
+    $createdRotIds[] = (int)$db->lastInsertId();
+
+    $dashHraRes = apiReq('GET', '/api/dashboard/summary', $hrAdminA['token']);
+    $dashHraStats = $dashHraRes['body']['attendance']['stats'] ?? [];
+    $dashHraEmpCount = is_array($dashHraRes['body']['employees'] ?? null) ? count($dashHraRes['body']['employees']) : -1;
+    $ctxHraAbsRes = apiReq('GET', '/api/_test_ai_ctx', $hrAdminA['token']);
+    $ctxHraBody = $ctxHraAbsRes['body'] ?? [];
+    $hAtt = $ctxHraBody['hierarchy_attendance_today'] ?? [];
+    $zeroReporteeHra = $mkUser('ZHRA', 'HR Admin', $superAdmin['eid']);
+    $ctxZeroHra = buildRoleScopedAssistantContext($db, [
+        'user_id' => $zeroReporteeHra['uid'], 'employee_id' => $zeroReporteeHra['eid'], 'role' => 'HR Admin', 'roles' => ['HR Admin'],
+    ]);
+    assertTrue(
+        $dashHraRes['status'] === 200
+        && $ctxHraAbsRes['status'] === 200
+        && isset($hAtt['absent_today'], $hAtt['present_today'], $hAtt['remote_today'], $hAtt['on_leave_today'], $hAtt['expected_working'], $hAtt['before_cutoff'], $hAtt['weekly_off'], $hAtt['holiday'], $hAtt['unconfigured_schedule'])
+        && $hAtt['absent_today'] === (int)($dashHraStats['absent'] ?? -1)
+        && $hAtt['absent_today'] === 2
+        && (int)($ctxHraBody['employees_summary']['total_employees'] ?? -1) === $dashHraEmpCount
+        && (int)($ctxHraBody['employees_summary']['total_active_roster'] ?? -1) === $dashHraEmpCount
+        && isset($ctxHraBody['my_today_attendance'], $ctxHraBody['my_leave_balances'], $ctxHraBody['my_leave_requests_summary'])
+        && $hAtt['on_leave_today'] >= 1
+        && $hAtt['weekly_off'] >= 1
+        && $hAtt['before_cutoff'] >= 1
+        && $hAtt['unconfigured_schedule'] >= 1
+        && ($ctxHraUnl['hierarchy_attendance_today']['absent_today'] ?? -1) === 0
+        && (int)($ctxZeroHra['employees_summary']['total_employees'] ?? -1) === 0
+        && (int)($ctxZeroHra['hierarchy_attendance_today']['absent_today'] ?? -1) === 0
+        && isset($ctxZeroHra['my_today_attendance']),
+        '6g1. HR Admin AI absent_today (2) & total_employees match Dashboard (self excluded even when self absent), personal my_* preserved, zero-reportee=0',
+        ['status' => $dashHraRes['status'], 'body' => ['dash' => $dashHraStats, 'dashEmpCount' => $dashHraEmpCount, 'ai' => $hAtt, 'aiEmp' => $ctxHraBody['employees_summary'] ?? null]]
+    );
+
+    // Valid punch for rotationEmp changes Absent (2 -> 1) and Present (0 -> 1)
+    $db->prepare("INSERT INTO attendances (employee_id, attendance_date, check_in, status, created_at, updated_at) VALUES (?, ?, NOW(), 'Present', NOW(), NOW())")
+        ->execute([$rotationEmp['eid'], $todayStr]);
+    $createdAttIds[] = (int)$db->lastInsertId();
+    $dashAfterPunch = apiReq('GET', '/api/dashboard/summary', $hrAdminA['token'])['body']['attendance']['stats'] ?? [];
+    $ctxAfterPunch = apiReq('GET', '/api/_test_ai_ctx', $hrAdminA['token'])['body']['hierarchy_attendance_today'] ?? [];
+    assertTrue(
+        (int)($dashAfterPunch['absent'] ?? -1) === 1
+        && (int)($ctxAfterPunch['absent_today'] ?? -1) === 1
+        && (int)($ctxAfterPunch['present_today'] ?? -1) >= 1,
+        '6g1b. Valid attendance punch moves rotationEmp from Absent to Present across both Dashboard and AI'
+    );
+
+    // Holiday exclusion check (if no active holiday already exists today)
+    $existingHolToday = $db->prepare("SELECT id FROM holidays WHERE holiday_date = ? AND is_active = 1 LIMIT 1");
+    $existingHolToday->execute([$todayStr]);
+    if (!$existingHolToday->fetchColumn()) {
+        $db->prepare("INSERT INTO holidays (name, holiday_date, holiday_type, is_active, created_at, updated_at) VALUES (?, ?, 'Company', 1, NOW(), NOW())")
+            ->execute(["TempHol_$suffix", $todayStr]);
+        $tempHolId = (int)$db->lastInsertId();
+        $createdHolidayIds[] = $tempHolId;
+
+        $ctxHraHolRes = apiReq('GET', '/api/_test_ai_ctx', $hrAdminA['token']);
+        $ctxHraHol = $ctxHraHolRes['body'] ?? [];
+        assertTrue(
+            ($ctxHraHol['hierarchy_attendance_today']['absent_today'] ?? -1) === 0
+            && ($ctxHraHol['hierarchy_attendance_today']['holiday'] ?? 0) >= 1,
+            '6g2. Active holiday excludes employees from HR Admin AI absent_today (0)'
+        );
+        $db->prepare("DELETE FROM holidays WHERE id = ?")->execute([$tempHolId]);
+        $createdHolidayIds = [];
+    }
+
+    assertTrue(
+        !isset($ctxMgr['hierarchy_attendance_today']['absent_today'])
+        && !isset($ctxEmp['hierarchy_attendance_today']['absent_today'])
+        && !isset($ctxPay['hierarchy_attendance_today']['absent_today']),
+        '6g3. Manager, Employee, and Finance/Payroll Admin do not receive HR Admin/HR Exec hierarchy_attendance_today'
+    );
+
+    // 6h. HR Executive AI team attendance matches /api/attendance/today (excludes self, includes reportees, zero PII)
+    $db->prepare("UPDATE employees SET shift_id = ? WHERE id = ?")->execute([$pastShiftId, $hrExecA['eid']]);
+    $attTodayHreRes = apiReq('GET', '/api/attendance/today', $hrExecA['token']);
+    $attTodayHreStats = $attTodayHreRes['body']['stats'] ?? [];
+    $ctxHreLiveRes = apiReq('GET', '/api/_test_ai_ctx', $hrExecA['token']);
+    $ctxHreLive = $ctxHreLiveRes['body'] ?? [];
+    $hreAtt = $ctxHreLive['hierarchy_attendance_today'] ?? [];
+    $hreJsonStr = json_encode($ctxHreLive);
+    assertTrue(
+        $attTodayHreRes['status'] === 200
+        && $ctxHreLiveRes['status'] === 200
+        && (int)($hreAtt['absent_today'] ?? -1) === (int)($attTodayHreStats['absent'] ?? -2)
+        && (int)($hreAtt['present_today'] ?? -1) === (int)($attTodayHreStats['present'] ?? -2)
+        && (int)($hreAtt['on_leave_today'] ?? -1) === (int)($attTodayHreStats['leave'] ?? -2)
+        && (int)($hreAtt['absent_today'] ?? -1) === 1
+        && (int)($hreAtt['present_today'] ?? -1) >= 1
+        && isset($hreAtt['expected_working'], $hreAtt['before_cutoff'], $hreAtt['weekly_off'], $hreAtt['holiday'], $hreAtt['unconfigured_schedule'])
+        && (int)($ctxHreLive['employees_summary']['direct_reportees_count'] ?? -1) === 2
+        && strpos($hreJsonStr, 'Joiner') === false
+        && strpos($hreJsonStr, '@pearlotest.local') === false,
+        '6h. HR Executive AI hierarchy_attendance_today matches /api/attendance/today (excludes self & B, zero PII)'
+    );
+
+    // 7a. Manager AI hierarchy counts, new joinees, team attendance parity with /api/attendance/today, team_leave_summary, fail-closed, zero PII
+    $mgrIndirectLeaf = $mkUser('MILA', 'Employee', $indMgrA['eid']);
+    $zeroMgr         = $mkUser('ZMGR', 'Manager', $hrExecA['eid']);
+    $unlinkedMgr     = $mkUser('UMGR', 'Manager', null, false);
+
+    // Set distinct joining dates for Manager reportees (and keep Manager self = today to verify self exclusion)
+    $tenDaysAgo   = date('Y-m-d', strtotime('-10 days'));
+    $sixtyDaysAgo = date('Y-m-d', strtotime('-60 days'));
+    $db->prepare("UPDATE employees SET date_of_joining = ? WHERE id = ?")->execute([$sixtyDaysAgo, $indMgrA['eid']]);
+    $db->prepare("UPDATE employees SET date_of_joining = ? WHERE id = ?")->execute([$tenDaysAgo, $indirectEmpA['eid']]);
+    $db->prepare("UPDATE employees SET date_of_joining = ? WHERE id = ?")->execute([$todayStr, $mgrIndirectLeaf['eid']]);
+    $db->prepare("UPDATE employees SET shift_id = ? WHERE id = ?")->execute([$pastShiftId, $mgrIndirectLeaf['eid']]);
+
+    // Leave requests for Manager's reportees:
+    // 1) Direct reportee Pending assigned to mgrA1 -> counts in pending_my_approval
+    // 2) Indirect reportee Pending assigned to indMgrA -> NOT awaiting mgrA1
+    // 3) Direct reportee Manager Approved forwarded to hrAdminA -> NOT awaiting mgrA1
+    $db->prepare("
+        INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 1.00, 'Mgr direct pending', 'Pending', ?, NOW(), NOW())
+    ")->execute([$indMgrA['eid'], $leaveTypeId, $todayStr, $todayStr, $mgrA1['eid']]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+
+    $db->prepare("
+        INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 1.00, 'Sub-mgr pending', 'Pending', ?, NOW(), NOW())
+    ")->execute([$mgrIndirectLeaf['eid'], $leaveTypeId, $todayStr, $todayStr, $indMgrA['eid']]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+
+    $db->prepare("
+        INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 1.00, 'Forwarded to HR Admin', 'Manager Approved', ?, NOW(), NOW())
+    ")->execute([$indirectEmpA['eid'], $leaveTypeId, $todayStr, $todayStr, $hrAdminA['eid']]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+
+    $attTodayMgrRes   = apiReq('GET', '/api/attendance/today', $mgrA1['token']);
+    $attTodayMgrStats = $attTodayMgrRes['body']['stats'] ?? [];
+    $ctxMgrLiveRes    = apiReq('GET', '/api/_test_ai_ctx', $mgrA1['token']);
+    $ctxMgrLive       = $ctxMgrLiveRes['body'] ?? [];
+    $mgrEmpSum        = $ctxMgrLive['employees_summary'] ?? [];
+    $mgrTeamAtt       = $ctxMgrLive['my_team_summary'] ?? [];
+    $mgrLeaveSum      = $ctxMgrLive['team_leave_summary'] ?? [];
+    $mgrJsonStr       = json_encode($ctxMgrLive);
+
+    assertTrue(
+        $attTodayMgrRes['status'] === 200
+        && $ctxMgrLiveRes['status'] === 200
+        && in_array('manager_reporting_team', $ctxMgrLive['access_scope'] ?? [], true)
+        && !empty($ctxMgrLive['hierarchy_scope_note'])
+        && (int)($mgrEmpSum['total_reportees'] ?? -1) === 10
+        && (int)($mgrEmpSum['total_employees'] ?? -1) === 10
+        && (int)($mgrEmpSum['total_active_roster'] ?? -1) === 10
+        && (int)($mgrEmpSum['direct_reportees_count'] ?? -1) === 9
+        && (int)($mgrEmpSum['indirect_reportees_count'] ?? -1) === 1
+        && (int)($mgrEmpSum['new_joinees_today'] ?? -1) === 4
+        && (int)($mgrEmpSum['new_joinees_last_30_days'] ?? -1) === 7
+        && (int)($mgrTeamAtt['total_reportees'] ?? -1) === 10
+        && (int)($mgrTeamAtt['team_present_today'] ?? -1) === (int)($attTodayMgrStats['present'] ?? -2)
+        && (int)($mgrTeamAtt['team_absent_today'] ?? -1) === (int)($attTodayMgrStats['absent'] ?? -2)
+        && (int)($mgrTeamAtt['team_remote_today'] ?? -1) === (int)($attTodayMgrStats['remote'] ?? -2)
+        && (int)($mgrTeamAtt['team_on_approved_leave_today'] ?? -1) === (int)($attTodayMgrStats['leave'] ?? -2)
+        && isset($mgrTeamAtt['expected_working'], $mgrTeamAtt['before_cutoff'], $mgrTeamAtt['weekly_off'], $mgrTeamAtt['holiday'], $mgrTeamAtt['unconfigured_schedule'])
+        && (int)($mgrLeaveSum['approved_on_leave_today'] ?? -1) === (int)($attTodayMgrStats['leave'] ?? -2)
+        && (int)($mgrLeaveSum['pending_my_approval'] ?? -1) === 1
+        && !empty($mgrLeaveSum['requests_by_status'])
+        && isset($ctxMgrLive['my_today_attendance'], $ctxMgrLive['my_leave_balances'], $ctxMgrLive['my_leave_requests_summary'])
+        && strpos($mgrJsonStr, '@pearlotest.local') === false
+        && strpos($mgrJsonStr, 'MILA') === false,
+        '7a. Manager AI hierarchy counts, new joinees, my_team_summary parity with /api/attendance/today, team_leave_summary.pending_my_approval=1, my_* preserved, zero PII',
+        ['status' => $ctxMgrLiveRes['status'], 'body' => ['emp' => $mgrEmpSum, 'att' => $mgrTeamAtt, 'dash' => $attTodayMgrStats, 'leave' => $mgrLeaveSum]]
+    );
+
+    // 7b. Zero-reportee Manager and Unlinked Manager fail closed with 0 counts
+    $ctxZeroMgr = apiReq('GET', '/api/_test_ai_ctx', $zeroMgr['token'])['body'] ?? [];
+    $ctxUnlMgr  = apiReq('GET', '/api/_test_ai_ctx', $unlinkedMgr['token'])['body'] ?? [];
+    assertTrue(
+        (int)($ctxZeroMgr['employees_summary']['total_reportees'] ?? -1) === 0
+        && (int)($ctxZeroMgr['my_team_summary']['total_reportees'] ?? -1) === 0
+        && (int)($ctxZeroMgr['my_team_summary']['team_absent_today'] ?? -1) === 0
+        && (int)($ctxZeroMgr['team_leave_summary']['pending_my_approval'] ?? -1) === 0
+        && isset($ctxZeroMgr['my_today_attendance'])
+        && (int)($ctxUnlMgr['employees_summary']['total_reportees'] ?? -1) === 0
+        && (int)($ctxUnlMgr['my_team_summary']['total_reportees'] ?? -1) === 0
+        && (int)($ctxUnlMgr['my_team_summary']['team_absent_today'] ?? -1) === 0
+        && (int)($ctxUnlMgr['team_leave_summary']['pending_my_approval'] ?? -1) === 0,
+        '7b. Zero-reportee and unlinked Manager fail closed with zero team counts'
+    );
+
+    // 8a. Linked Employee: check-in/out timestamps, my_attendance_summary, my_leave_balances, my_leave_requests_summary, isolation
+    $empSelf     = $mkUser('ESLF', 'Employee', $mgrA1['eid']);
+    $empOther    = $mkUser('EOTH', 'Employee', $mgrB1['eid']);
+    $empNoLeave  = $mkUser('ENOL', 'Employee', $mgrA1['eid']);
+    $empUnlinked = $mkUser('EUNL', 'Employee', null, false);
+
+    $curYear = (int)date('Y');
+    $db->prepare("INSERT INTO leave_balances (employee_id, leave_type_id, year, allocated_days, used_days, remaining_days, created_at, updated_at) VALUES (?, ?, ?, 12.00, 2.00, 10.00, NOW(), NOW())")
+        ->execute([$empSelf['eid'], $leaveTypeId, $curYear]);
+    $db->prepare("INSERT INTO leave_balances (employee_id, leave_type_id, year, allocated_days, used_days, remaining_days, created_at, updated_at) VALUES (?, ?, ?, 20.00, 5.00, 15.00, NOW(), NOW())")
+        ->execute([$empOther['eid'], $leaveTypeId, $curYear]);
+
+    $checkInTs  = $todayStr . ' 09:05:00';
+    $checkOutTs = $todayStr . ' 18:10:00';
+    $db->prepare("INSERT INTO attendances (employee_id, attendance_date, check_in, status, created_at, updated_at) VALUES (?, ?, ?, 'Present', NOW(), NOW())")
+        ->execute([$empSelf['eid'], $todayStr, $checkInTs]);
+    $selfAttId = (int)$db->lastInsertId();
+    $createdAttIds[] = $selfAttId;
+
+    $ctxEmpIn = apiReq('GET', '/api/_test_ai_ctx', $empSelf['token'])['body'] ?? [];
+    assertTrue(
+        ($ctxEmpIn['my_today_attendance']['checked_in'] ?? false) === true
+        && ($ctxEmpIn['my_today_attendance']['checked_out'] ?? true) === false
+        && ($ctxEmpIn['my_today_attendance']['check_in_time'] ?? null) === $checkInTs
+        && array_key_exists('check_out_time', $ctxEmpIn['my_today_attendance'] ?? [])
+        && $ctxEmpIn['my_today_attendance']['check_out_time'] === null,
+        '8a1. Linked Employee checked-in context includes exact check_in_time and null check_out_time'
+    );
+
+    $db->prepare("UPDATE attendances SET check_out = ? WHERE id = ?")->execute([$checkOutTs, $selfAttId]);
+    $histDay = date('Y-m-02');
+    if ($histDay === $todayStr) {
+        $histDay = date('Y-m-01');
+    }
+    $db->prepare("INSERT INTO attendances (employee_id, attendance_date, check_in, check_out, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'Late', NOW(), NOW())")
+        ->execute([$empSelf['eid'], $histDay, $histDay . ' 09:45:00', $histDay . ' 18:00:00']);
+    $createdAttIds[] = (int)$db->lastInsertId();
+    // Other employee attendance must not leak into empSelf
+    $db->prepare("INSERT INTO attendances (employee_id, attendance_date, check_in, status, created_at, updated_at) VALUES (?, ?, ?, 'Present', NOW(), NOW())")
+        ->execute([$empOther['eid'], $todayStr, $todayStr . ' 08:30:00']);
+    $createdAttIds[] = (int)$db->lastInsertId();
+
+    $ctxEmpOut = apiReq('GET', '/api/_test_ai_ctx', $empSelf['token'])['body'] ?? [];
+    $empSum = $ctxEmpOut['my_attendance_summary'] ?? [];
+    $empBal0 = $ctxEmpOut['my_leave_balances'][0] ?? [];
+    assertTrue(
+        ($ctxEmpOut['my_today_attendance']['checked_out'] ?? false) === true
+        && ($ctxEmpOut['my_today_attendance']['check_out_time'] ?? null) === $checkOutTs
+        && ($empSum['period_start'] ?? '') === date('Y-m-01')
+        && ($empSum['period_end'] ?? '') === $todayStr
+        && (int)($empSum['total_present'] ?? 0) >= 2
+        && (int)($empSum['total_late'] ?? 0) >= 1
+        && count($empSum['recent_attendance_records'] ?? []) >= 2
+        && (float)($empBal0['allocated_days'] ?? 0) === 12.0
+        && (float)($empBal0['remaining_days'] ?? 0) === 10.0,
+        '8a2. Linked Employee checked-out timestamp, my_attendance_summary, and my_leave_balances reflect self only'
+    );
+
+    // 8b. Employee attendance edge cases when no row exists today
+    $empEdge = $mkUser('EEDG', 'Employee', $mgrA1['eid']);
+    $db->prepare("UPDATE employees SET shift_id = ? WHERE id = ?")->execute([$beforeShiftId, $empEdge['eid']]);
+    $ctxBef = apiReq('GET', '/api/_test_ai_ctx', $empEdge['token'])['body'] ?? [];
+
+    $db->prepare("UPDATE employees SET shift_id = ? WHERE id = ?")->execute([$pastShiftId, $empEdge['eid']]);
+    $ctxAft = apiReq('GET', '/api/_test_ai_ctx', $empEdge['token'])['body'] ?? [];
+
+    $db->prepare("INSERT INTO employee_weekly_off_exceptions (employee_id, weekly_off_days, reason, created_at, updated_at) VALUES (?, ?, 'Emp WO', NOW(), NOW())")
+        ->execute([$empEdge['eid'], json_encode([$todayDow])]);
+    $createdExcEmpIds[] = $empEdge['eid'];
+    $ctxWo = apiReq('GET', '/api/_test_ai_ctx', $empEdge['token'])['body'] ?? [];
+
+    $db->prepare("DELETE FROM employee_weekly_off_exceptions WHERE employee_id = ?")->execute([$empEdge['eid']]);
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, created_at, updated_at) VALUES (?, ?, ?, ?, 1.00, 'Emp Leave', 'Approved', NOW(), NOW())")
+        ->execute([$empEdge['eid'], $leaveTypeId, $todayStr, $todayStr]);
+    $edgeLeaveId = (int)$db->lastInsertId();
+    $createdLeaveReqs[] = $edgeLeaveId;
+    $ctxLv = apiReq('GET', '/api/_test_ai_ctx', $empEdge['token'])['body'] ?? [];
+    $db->prepare("DELETE FROM leave_requests WHERE id = ?")->execute([$edgeLeaveId]);
+
+    $holCheck = $db->prepare("SELECT id FROM holidays WHERE holiday_date = ? AND is_active = 1 LIMIT 1");
+    $holCheck->execute([$todayStr]);
+    $holStatusOk = true;
+    if (!$holCheck->fetchColumn()) {
+        $db->prepare("INSERT INTO holidays (name, holiday_date, holiday_type, is_active, created_at, updated_at) VALUES (?, ?, 'Company', 1, NOW(), NOW())")
+            ->execute(["EmpHol_$suffix", $todayStr]);
+        $empHolId = (int)$db->lastInsertId();
+        $ctxHol = apiReq('GET', '/api/_test_ai_ctx', $empEdge['token'])['body'] ?? [];
+        $holStatusOk = (($ctxHol['my_today_attendance']['status'] ?? '') === 'Holiday');
+        $db->prepare("DELETE FROM holidays WHERE id = ?")->execute([$empHolId]);
+    }
+
+    assertTrue(
+        ($ctxBef['my_today_attendance']['status'] ?? '') === 'Before attendance cutoff'
+        && ($ctxAft['my_today_attendance']['status'] ?? '') === 'Absent'
+        && ($ctxWo['my_today_attendance']['status'] ?? '') === 'Weekly off'
+        && ($ctxLv['my_today_attendance']['status'] ?? '') === 'On approved leave'
+        && $holStatusOk,
+        '8b. Employee unpunched attendance distinguishes Before attendance cutoff, Absent, Weekly off, On approved leave, and Holiday'
+    );
+
+    // 8c. Leave approval edge cases: my_recent_leave_requests + current_approver_name
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at) VALUES (?, ?, ?, ?, 1.00, 'Pending mgr', 'Pending', ?, NOW(), NOW())")
+        ->execute([$empSelf['eid'], $leaveTypeId, $todayStr, $todayStr, $mgrA1['eid']]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at) VALUES (?, ?, ?, ?, 1.00, 'Fwd HR', 'Manager Approved', ?, NOW(), NOW())")
+        ->execute([$empSelf['eid'], $leaveTypeId, $todayStr, $todayStr, $hrAdminA['eid']]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at) VALUES (?, ?, ?, ?, 1.00, 'Other mgr', 'Pending', ?, NOW(), NOW())")
+        ->execute([$empSelf['eid'], $leaveTypeId, $todayStr, $todayStr, $indMgrA['eid']]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at) VALUES (?, ?, ?, ?, 1.00, 'Done approved', 'Approved', NULL, NOW(), NOW())")
+        ->execute([$empSelf['eid'], $leaveTypeId, $todayStr, $todayStr]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at) VALUES (?, ?, ?, ?, 1.00, 'Done rejected', 'Rejected', NULL, NOW(), NOW())")
+        ->execute([$empSelf['eid'], $leaveTypeId, $todayStr, $todayStr]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+    // Other employee leave request (must never appear in empSelf)
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at) VALUES (?, ?, ?, ?, 1.00, 'Other emp leave', 'Pending', ?, NOW(), NOW())")
+        ->execute([$empOther['eid'], $leaveTypeId, $todayStr, $todayStr, $mgrB1['eid']]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+
+    $ctxEmpLv = apiReq('GET', '/api/_test_ai_ctx', $empSelf['token'])['body'] ?? [];
+    $ctxNoLv  = apiReq('GET', '/api/_test_ai_ctx', $empNoLeave['token'])['body'] ?? [];
+    $recentReqs = $ctxEmpLv['my_recent_leave_requests'] ?? [];
+    $approversFound = array_column($recentReqs, 'current_approver_name');
+    assertTrue(
+        count($recentReqs) === 5
+        && in_array("MGRA $suffix", $approversFound, true)
+        && in_array("HRA $suffix", $approversFound, true)
+        && in_array("IMGA $suffix", $approversFound, true)
+        && !in_array("MGRB $suffix", $approversFound, true)
+        && count(array_filter($recentReqs, fn($r) => in_array($r['status'], ['Approved', 'Rejected'], true) && $r['current_approver_name'] === null)) === 2
+        && ($ctxNoLv['my_recent_leave_requests'] ?? null) === []
+        && ($ctxNoLv['my_leave_requests_summary'] ?? null) === [],
+        '8c. my_recent_leave_requests returns bounded 5 items with exact current_approver_name per stage and null on terminal states'
+    );
+
+    // 8d & 8e. Employee isolation and Unlinked Employee fail-closed
+    $empSelfJson = json_encode($ctxEmpLv);
+    $ctxUnlEmp = apiReq('GET', '/api/_test_ai_ctx', $empUnlinked['token'])['body'] ?? [];
+    assertTrue(
+        ($ctxEmpLv['access_scope'] ?? []) === ['employee_self_service_only']
+        && !isset(
+            $ctxEmpLv['employees_summary'],
+            $ctxEmpLv['my_team_summary'],
+            $ctxEmpLv['team_leave_summary'],
+            $ctxEmpLv['hierarchy_attendance_today'],
+            $ctxEmpLv['hierarchy_leave_summary'],
+            $ctxEmpLv['organization_attendance_today'],
+            $ctxEmpLv['recruitment_summary']
+        )
+        && strpos($empSelfJson, 'EOTH') === false
+        && strpos($empSelfJson, '@pearlotest.local') === false
+        && ($ctxUnlEmp['access_scope'] ?? []) === ['employee_self_service_only']
+        && isset($ctxUnlEmp['restricted_modules']['unlinked_employee_profile'])
+        && !isset(
+            $ctxUnlEmp['my_today_attendance'],
+            $ctxUnlEmp['my_attendance_summary'],
+            $ctxUnlEmp['my_leave_balances'],
+            $ctxUnlEmp['my_leave_requests_summary'],
+            $ctxUnlEmp['my_recent_leave_requests']
+        ),
+        '8d/8e. Employee AI strictly isolates self-only data and unlinked Employee fails closed'
+    );
+
+    // 9a. Linked Finance/Payroll Admin AI context: roster count + own my_* only, no team/org-att/recruitment/payroll PII
+    $payLinked   = $mkUser('PAYL', 'Finance/Payroll Admin', $superAdmin['eid']);
+    $payUnlinked = $mkUser('PAYU', 'Finance/Payroll Admin', null, false);
+
+    $db->prepare("INSERT INTO attendances (employee_id, attendance_date, check_in, status, created_at, updated_at) VALUES (?, ?, ?, 'Present', NOW(), NOW())")
+        ->execute([$payLinked['eid'], $todayStr, $todayStr . ' 09:15:00']);
+    $createdAttIds[] = (int)$db->lastInsertId();
+    $db->prepare("INSERT INTO leave_balances (employee_id, leave_type_id, year, allocated_days, used_days, remaining_days, created_at, updated_at) VALUES (?, ?, ?, 14.00, 3.00, 11.00, NOW(), NOW())")
+        ->execute([$payLinked['eid'], $leaveTypeId, $curYear]);
+    $db->prepare("INSERT INTO leave_requests (employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at) VALUES (?, ?, ?, ?, 1.00, 'Pay self leave', 'Pending', ?, NOW(), NOW())")
+        ->execute([$payLinked['eid'], $leaveTypeId, $todayStr, $todayStr, $superAdmin['eid']]);
+    $createdLeaveReqs[] = (int)$db->lastInsertId();
+
+    $expectedRosterCount = (int)$db->query("SELECT COUNT(*) FROM employees WHERE deleted_at IS NULL")->fetchColumn();
+    $ctxPayLinked = apiReq('GET', '/api/_test_ai_ctx', $payLinked['token'])['body'] ?? [];
+    $ctxPayJson = json_encode($ctxPayLinked);
+    assertTrue(
+        ($ctxPayLinked['access_scope'] ?? []) === ['payroll_admin_self_and_directory_count']
+        && (int)($ctxPayLinked['employees_summary']['total_active_roster'] ?? -1) === $expectedRosterCount
+        && !isset(
+            $ctxPayLinked['employees_summary']['new_joinees_today'],
+            $ctxPayLinked['employees_summary']['new_joinees_last_30_days'],
+            $ctxPayLinked['employees_summary']['by_department'],
+            $ctxPayLinked['my_team_summary'],
+            $ctxPayLinked['team_leave_summary'],
+            $ctxPayLinked['hierarchy_attendance_today'],
+            $ctxPayLinked['hierarchy_leave_summary'],
+            $ctxPayLinked['organization_attendance_today'],
+            $ctxPayLinked['recruitment_summary']
+        )
+        && ($ctxPayLinked['my_today_attendance']['check_in_time'] ?? null) === ($todayStr . ' 09:15:00')
+        && isset($ctxPayLinked['my_attendance_summary'])
+        && (float)($ctxPayLinked['my_leave_balances'][0]['allocated_days'] ?? 0) === 14.0
+        && count($ctxPayLinked['my_recent_leave_requests'] ?? []) === 1
+        && ($ctxPayLinked['my_recent_leave_requests'][0]['current_approver_name'] ?? '') === "SA $suffix"
+        && isset(
+            $ctxPayLinked['restricted_modules']['organization_attendance_summary'],
+            $ctxPayLinked['restricted_modules']['other_employees_leave_requests_and_balances'],
+            $ctxPayLinked['restricted_modules']['payroll_and_salary_details_in_ai']
+        )
+        && strpos($ctxPayJson, 'ESLF') === false
+        && strpos($ctxPayJson, 'EOTH') === false
+        && strpos($ctxPayJson, '@pearlotest.local') === false,
+        '9a. Linked Finance/Payroll Admin receives roster count and own my_* only (no team/org attendance/recruitment/other employee/payroll PII)'
+    );
+
+    // 9b. Role alias recognition: both 'Finance/Payroll Admin' and 'Payroll Admin' enter the same branch
+    $ctxAlias1 = buildRoleScopedAssistantContext($db, [
+        'user_id' => $payLinked['uid'], 'employee_id' => $payLinked['eid'],
+        'role' => 'Finance/Payroll Admin', 'roles' => ['Finance/Payroll Admin'],
+    ]);
+    $ctxAlias2 = buildRoleScopedAssistantContext($db, [
+        'user_id' => $payLinked['uid'], 'employee_id' => $payLinked['eid'],
+        'role' => 'Payroll Admin', 'roles' => ['Payroll Admin'],
+    ]);
+    assertTrue(
+        ($ctxAlias1['access_scope'] ?? []) === ['payroll_admin_self_and_directory_count']
+        && ($ctxAlias2['access_scope'] ?? []) === ['payroll_admin_self_and_directory_count']
+        && !in_array('employee_self_service_only', $ctxAlias1['access_scope'] ?? [], true)
+        && !in_array('employee_self_service_only', $ctxAlias2['access_scope'] ?? [], true),
+        '9b. Both Finance/Payroll Admin and Payroll Admin enter payroll_admin_self_and_directory_count without falling through to Employee'
+    );
+
+    // 9c. Unlinked Finance/Payroll Admin fails closed for personal my_* while retaining roster count
+    $ctxPayUnl = apiReq('GET', '/api/_test_ai_ctx', $payUnlinked['token'])['body'] ?? [];
+    assertTrue(
+        ($ctxPayUnl['access_scope'] ?? []) === ['payroll_admin_self_and_directory_count']
+        && (int)($ctxPayUnl['employees_summary']['total_active_roster'] ?? -1) === $expectedRosterCount
+        && isset($ctxPayUnl['restricted_modules']['unlinked_employee_profile'])
+        && !isset(
+            $ctxPayUnl['my_today_attendance'],
+            $ctxPayUnl['my_attendance_summary'],
+            $ctxPayUnl['my_leave_balances'],
+            $ctxPayUnl['my_leave_requests_summary'],
+            $ctxPayUnl['my_recent_leave_requests']
+        ),
+        '9c. Unlinked Finance/Payroll Admin fails closed for all personal my_* data while preserving roster count'
     );
 } finally {
     proc_terminate($serverProc);
     @unlink($routerScript);
     @rmdir($tmpDir);
 
+    if (!empty($createdAttIds)) {
+        $in = implode(',', array_map('intval', $createdAttIds));
+        $db->exec("DELETE FROM attendances WHERE id IN ($in)");
+    }
+    if (!empty($createdRotIds)) {
+        $in = implode(',', array_map('intval', $createdRotIds));
+        $db->exec("DELETE FROM employee_shift_rotations WHERE id IN ($in)");
+    }
+    if (!empty($createdHolidayIds)) {
+        $in = implode(',', array_map('intval', $createdHolidayIds));
+        $db->exec("DELETE FROM holidays WHERE id IN ($in)");
+    }
+    if (!empty($createdExcEmpIds)) {
+        $in = implode(',', array_map('intval', $createdExcEmpIds));
+        $db->exec("DELETE FROM employee_weekly_off_exceptions WHERE employee_id IN ($in)");
+    }
     if (!empty($createdTeamReqs)) {
         $in = implode(',', array_map('intval', $createdTeamReqs));
         $db->exec("DELETE FROM team_member_requests WHERE id IN ($in)");
@@ -580,6 +1223,10 @@ try {
         $db->exec("DELETE FROM leave_balances WHERE employee_id IN ($in)");
         $db->exec("DELETE FROM employees WHERE id IN ($in)");
     }
+    if (!empty($createdShiftIds)) {
+        $in = implode(',', array_map('intval', $createdShiftIds));
+        $db->exec("DELETE FROM shifts WHERE id IN ($in)");
+    }
     if (!empty($createdUsers)) {
         $in = implode(',', array_map('intval', $createdUsers));
         $db->exec("DELETE FROM notifications WHERE notifiable_id IN ($in)");
@@ -591,6 +1238,16 @@ try {
     }
     if ($createdDeptId) {
         $db->exec("DELETE FROM departments WHERE id = " . (int)$createdDeptId);
+    }
+    if ($grantedHrAdminDash && $createdDashPermId === null) {
+        $dashPid = (int)$db->query("SELECT id FROM permissions WHERE name = 'dashboard.view' LIMIT 1")->fetchColumn();
+        if ($dashPid > 0) {
+            $db->prepare("DELETE FROM role_has_permissions WHERE permission_id = ? AND role_id = ?")->execute([$dashPid, $roleIds['HR Admin']]);
+        }
+    }
+    if ($createdDashPermId !== null) {
+        $db->prepare("DELETE FROM role_has_permissions WHERE permission_id = ?")->execute([$createdDashPermId]);
+        $db->prepare("DELETE FROM permissions WHERE id = ?")->execute([$createdDashPermId]);
     }
     if ($createdLeaveTypeId) {
         $db->exec("DELETE FROM leave_types WHERE id = " . (int)$createdLeaveTypeId);

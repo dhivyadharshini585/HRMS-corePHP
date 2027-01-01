@@ -1,17 +1,28 @@
 import React, { useEffect, useState } from 'react';
 import { helpdeskService } from '../../services/helpdeskService';
+import { getEmployees } from '../../services/employeeService';
+import { useAuthContext } from '../../context/AuthContext';
 import { IconSearch, IconPlus } from '../../components/common/Icons';
 import CustomSelect from '../../components/common/CustomSelect';
 import AlertBanner from '../../components/common/AlertBanner';
 
 export default function TicketList() {
+  const { user, hasAnyRole } = useAuthContext();
+  const canManageHelpdesk = hasAnyRole(['Super Admin', 'HR Admin', 'HR Executive', 'Manager']);
+  const isFinanceOnly = hasAnyRole(['Finance/Payroll Admin', 'Payroll Admin']) && !canManageHelpdesk;
   const [tickets, setTickets] = useState([]);
+  const [employees, setEmployees] = useState([]);
   const [statusCounts, setStatusCounts] = useState({});
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('Open');
   const [searchTerm, setSearchTerm] = useState('');
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState('');
+
+  // Assign Modal state
+  const [assigningTicket, setAssigningTicket] = useState(null);
+  const [selectedAssigneeId, setSelectedAssigneeId] = useState('');
+  const [assignSubmitting, setAssignSubmitting] = useState(false);
 
   // New Ticket Modal state
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -27,6 +38,45 @@ export default function TicketList() {
     loadTickets();
     loadStatusCounts();
   }, []);
+
+  useEffect(() => {
+    if (canManageHelpdesk) {
+      getEmployees({ per_page: 200, employment_status: 'Active' })
+        .then((res) => {
+          const list = Array.isArray(res) ? res : res?.data || [];
+          setEmployees(list.filter((e) => e && e.user_id && e.employment_status === 'Active'));
+        })
+        .catch(() => setEmployees([]));
+    }
+  }, [canManageHelpdesk]);
+
+  const openAssignModal = (ticket) => {
+    setError(null);
+    setSuccessMsg('');
+    setAssigningTicket(ticket);
+    const currentUserId = ticket.assigned_agent?.id;
+    const matchedEmp = currentUserId ? employees.find((e) => Number(e.user_id) === Number(currentUserId)) : null;
+    setSelectedAssigneeId(matchedEmp ? String(matchedEmp.id) : '');
+  };
+
+  const handleAssignSubmit = async (e) => {
+    e.preventDefault();
+    if (!assigningTicket || !selectedAssigneeId || assignSubmitting) return;
+    setAssignSubmitting(true);
+    setError(null);
+    try {
+      await helpdeskService.assignTicket(assigningTicket.id, Number(selectedAssigneeId));
+      setSuccessMsg(`Ticket ${assigningTicket.ticket_number} assigned successfully.`);
+      setAssigningTicket(null);
+      setSelectedAssigneeId('');
+      loadTickets();
+      loadStatusCounts();
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to assign ticket.');
+    } finally {
+      setAssignSubmitting(false);
+    }
+  };
 
   const loadTickets = async () => {
     setLoading(true);
@@ -187,10 +237,17 @@ export default function TicketList() {
                 <th>Priority</th>
                 <th>Assigned To</th>
                 <th>Status</th>
+                {canManageHelpdesk && <th style={{ textAlign: 'right' }}>Actions</th>}
               </tr>
             </thead>
             <tbody>
-              {filteredTickets.map(ticket => (
+              {filteredTickets.map(ticket => {
+                const isAssignedToMe = Boolean(user?.id) && Number(ticket.assigned_agent?.id) === Number(user.id);
+                const canEditStatus = canManageHelpdesk || (!isFinanceOnly && isAssignedToMe);
+                const assigneeName = ticket.assigned_agent
+                  ? `${ticket.assigned_agent.first_name || ''} ${ticket.assigned_agent.last_name || ''}`.trim()
+                  : '';
+                return (
                 <tr key={ticket.id}>
                   <td style={{ fontWeight: '600', color: 'var(--primary-color)' }}>{ticket.ticket_number}</td>
                   <td>{ticket.problem}</td>
@@ -200,25 +257,94 @@ export default function TicketList() {
                       {ticket.priority}
                     </span>
                   </td>
-                  <td>{ticket.assignee ? ticket.assignee.name : (ticket.assigned_to_name || 'Unassigned')}</td>
+                  <td>{assigneeName || 'Unassigned'}</td>
                   <td>
-                    <CustomSelect
-                      className="filter-select"
-                      style={{ padding: '0.25rem 2rem 0.25rem 0.5rem', fontSize: '0.875rem' }}
-                      value={ticket.status}
-                      onChange={(e) => handleStatusChange(ticket.id, e.target.value)}
-                    >
-                      {tabs.map(statusOption => (
-                        <option key={statusOption} value={statusOption}>{statusOption}</option>
-                      ))}
-                    </CustomSelect>
+                    {canEditStatus ? (
+                      <CustomSelect
+                        className="filter-select"
+                        style={{ padding: '0.25rem 2rem 0.25rem 0.5rem', fontSize: '0.875rem' }}
+                        value={ticket.status}
+                        onChange={(e) => handleStatusChange(ticket.id, e.target.value)}
+                      >
+                        {(canManageHelpdesk ? tabs : Array.from(new Set([ticket.status, 'In Progress', 'Resolved']))).map(statusOption => (
+                          <option
+                            key={statusOption}
+                            value={statusOption}
+                            disabled={!canManageHelpdesk && !['In Progress', 'Resolved'].includes(statusOption)}
+                          >
+                            {statusOption}
+                          </option>
+                        ))}
+                      </CustomSelect>
+                    ) : (
+                      <span className={`badge badge-${ticket.status === 'Resolved' || ticket.status === 'Closed' ? 'active' : ticket.status === 'In Progress' || ticket.status === 'Assigned' ? 'warning' : 'info'}`}>
+                        {ticket.status}
+                      </span>
+                    )}
                   </td>
+                  {canManageHelpdesk && (
+                    <td style={{ textAlign: 'right' }}>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: '0.25rem 0.6rem', fontSize: '0.8rem' }}
+                        onClick={() => openAssignModal(ticket)}
+                      >
+                        {assigneeName ? 'Reassign' : 'Assign'}
+                      </button>
+                    </td>
+                  )}
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         )}
       </div>
+
+      {/* Assign Ticket Modal */}
+      {assigningTicket && canManageHelpdesk && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', justifyContent: 'center', alignItems: 'center', padding: 'var(--space-4)' }}>
+          <div className="detail-card" style={{ width: '100%', maxWidth: '460px', backgroundColor: 'var(--bg-surface)' }}>
+            <div className="detail-card-header">
+              <h3 style={{ fontSize: '1.125rem', fontWeight: '600' }}>
+                {assigningTicket.assigned_agent ? 'Reassign Ticket' : 'Assign Ticket'} — {assigningTicket.ticket_number}
+              </h3>
+              <button onClick={() => setAssigningTicket(null)} className="btn-secondary" style={{ padding: '0.25rem 0.5rem' }} disabled={assignSubmitting}>✕</button>
+            </div>
+            <form onSubmit={handleAssignSubmit} style={{ padding: 'var(--space-6)', display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
+              {assigningTicket.assigned_agent && (
+                <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                  Current Assignee: <strong>{assigningTicket.assigned_agent.first_name} {assigningTicket.assigned_agent.last_name}</strong>
+                </div>
+              )}
+              <div>
+                <label style={{ display: 'block', fontSize: '0.875rem', fontWeight: '500', marginBottom: '4px' }}>Assign To *</label>
+                <CustomSelect
+                  required
+                  className="filter-select"
+                  style={{ width: '100%' }}
+                  value={selectedAssigneeId}
+                  onChange={(e) => setSelectedAssigneeId(e.target.value)}
+                >
+                  <option value="">Select Employee...</option>
+                  {employees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.employee_code} — {emp.first_name} {emp.last_name}
+                    </option>
+                  ))}
+                </CustomSelect>
+              </div>
+              <div style={{ display: 'flex', gap: 'var(--space-3)', justifyContent: 'flex-end' }}>
+                <button type="button" onClick={() => setAssigningTicket(null)} className="btn-secondary" disabled={assignSubmitting}>Cancel</button>
+                <button type="submit" className="btn-primary" disabled={assignSubmitting || !selectedAssigneeId}>
+                  {assignSubmitting ? 'Assigning...' : 'Save Assignment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* New Ticket Modal */}
       {showCreateModal && (

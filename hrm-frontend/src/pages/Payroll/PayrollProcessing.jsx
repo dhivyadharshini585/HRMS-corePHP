@@ -1,12 +1,21 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPayroll, getPayrolls } from '../../services/payrollService';
 import { getEmployees } from '../../services/employeeService';
-import { IconUsers, IconCalendar, IconSettings, IconCheck, IconEye } from '../../components/common/Icons';
+import { IconUsers, IconCalendar, IconSettings, IconCheck, IconEye, IconSearch } from '../../components/common/Icons';
 import CustomSelect from '../../components/common/CustomSelect';
 import AlertBanner from '../../components/common/AlertBanner';
 
+const formatEmployeeLabel = (emp) => {
+  if (!emp) return '';
+  const name = `${emp.first_name || ''} ${emp.last_name || ''}`.trim();
+  return emp.employee_code ? `${name} — ${emp.employee_code}` : name;
+};
+
 export default function PayrollProcessing({ onProcessed }) {
   const [employeeId, setEmployeeId] = useState('');
+  const [employeeSearch, setEmployeeSearch] = useState('');
+  const [employeeDropdownOpen, setEmployeeDropdownOpen] = useState(false);
+  const employeeSelectorRef = useRef(null);
   const [month, setMonth] = useState(new Date().getMonth() + 1);
   const [year, setYear] = useState(new Date().getFullYear());
   const [employees, setEmployees] = useState([]);
@@ -41,6 +50,35 @@ export default function PayrollProcessing({ onProcessed }) {
     fetchData();
   }, []);
 
+  useEffect(() => {
+    const handleClickOutside = (event) => {
+      if (employeeSelectorRef.current && !employeeSelectorRef.current.contains(event.target)) {
+        setEmployeeDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const filteredEmployees = useMemo(() => {
+    const q = employeeSearch.trim().toLowerCase();
+    if (!q) return employees;
+    return employees.filter((emp) => {
+      const first = (emp.first_name || '').toLowerCase();
+      const last = (emp.last_name || '').toLowerCase();
+      const full = `${first} ${last}`.trim();
+      const code = (emp.employee_code || '').toLowerCase();
+      const label = `${full} — ${code}`;
+      return first.includes(q) || last.includes(q) || full.includes(q) || code.includes(q) || label.includes(q);
+    });
+  }, [employees, employeeSearch]);
+
+  const handleSelectEmployee = (emp) => {
+    setEmployeeId(String(emp.id));
+    setEmployeeSearch(formatEmployeeLabel(emp));
+    setEmployeeDropdownOpen(false);
+  };
+
   const fetchRecentPayrolls = async () => {
     try {
       const data = await getPayrolls();
@@ -56,9 +94,11 @@ export default function PayrollProcessing({ onProcessed }) {
     setSuccess('');
     setLoading(true);
     try {
-      await createPayroll({ employee_id: employeeId, month, year });
-      setSuccess('Payroll processed successfully');
+      const res = await createPayroll({ employee_id: employeeId, month, year });
+      const warning = res?.data?.warning;
+      setSuccess(warning ? `Payroll processed successfully. Note: ${warning}` : 'Payroll processed successfully');
       setEmployeeId('');
+      setEmployeeSearch('');
       fetchRecentPayrolls();
       if (onProcessed) onProcessed();
     } catch (err) {
@@ -129,22 +169,85 @@ export default function PayrollProcessing({ onProcessed }) {
       />
 
       <div className="filters-bar" style={{ marginBottom: 'var(--space-6)' }}>
-        <div className="filter-group">
+        <div className="filter-group" ref={employeeSelectorRef} style={{ position: 'relative' }}>
           <label className="filter-label">Employee *</label>
-          <CustomSelect
-            value={employeeId}
-            onChange={(e) => setEmployeeId(e.target.value)}
-            className="filter-select"
-            required
-            disabled={fetchingEmployees || loading}
-          >
-            <option value="">Select Employee</option>
-            {employees.map((emp) => (
-              <option key={emp.id} value={emp.id}>
-                {emp.first_name} {emp.last_name} ({emp.employee_id})
-              </option>
-            ))}
-          </CustomSelect>
+          <div style={{ position: 'relative' }}>
+            <input
+              type="text"
+              className="filter-input"
+              placeholder="Search by employee name or code..."
+              value={employeeSearch}
+              onFocus={() => setEmployeeDropdownOpen(true)}
+              onChange={(e) => {
+                setEmployeeSearch(e.target.value);
+                setEmployeeDropdownOpen(true);
+                if (employeeId) {
+                  setEmployeeId('');
+                }
+              }}
+              disabled={fetchingEmployees || loading}
+              style={{ paddingRight: '2rem', minWidth: '260px' }}
+              aria-label="Search Process Payroll Employee"
+            />
+            <IconSearch
+              width="15"
+              height="15"
+              style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }}
+            />
+          </div>
+          {employeeDropdownOpen && !fetchingEmployees && !loading && (
+            <div
+              role="listbox"
+              aria-label="Process Payroll Employee Results"
+              style={{
+                position: 'absolute',
+                top: '100%',
+                left: 0,
+                right: 0,
+                zIndex: 50,
+                backgroundColor: '#FFFFFF',
+                border: '1px solid var(--border-color, #DCE6EC)',
+                borderRadius: '8px',
+                boxShadow: '0 8px 20px rgba(18, 52, 90, 0.14)',
+                maxHeight: '220px',
+                overflowY: 'auto',
+                marginTop: '4px'
+              }}
+            >
+              {filteredEmployees.length === 0 ? (
+                <div style={{ padding: '0.6rem 0.75rem', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                  No matching employees found.
+                </div>
+              ) : (
+                filteredEmployees.map((emp) => {
+                  const isSelected = String(emp.id) === String(employeeId);
+                  return (
+                    <button
+                      key={emp.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      onClick={() => handleSelectEmployee(emp)}
+                      style={{
+                        display: 'block',
+                        width: '100%',
+                        textAlign: 'left',
+                        padding: '0.55rem 0.75rem',
+                        border: 'none',
+                        background: isSelected ? '#ECFDF5' : 'transparent',
+                        color: 'var(--text-primary)',
+                        cursor: 'pointer',
+                        fontSize: '0.875rem',
+                        fontWeight: isSelected ? '600' : '400'
+                      }}
+                    >
+                      {formatEmployeeLabel(emp)}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
 
         <div className="filter-group">
@@ -312,9 +415,23 @@ export default function PayrollProcessing({ onProcessed }) {
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 'var(--space-2)' }}>
                   <span style={{ color: 'var(--text-secondary, #6b7280)' }}>Total Deductions</span>
                   <span style={{ fontWeight: 500, color: 'var(--danger-color, #dc2626)' }}>
-                    -{formatCurrency(selectedPayroll.total_deductions || (selectedPayroll.gross_earnings - selectedPayroll.net_salary))}
+                    -{formatCurrency(selectedPayroll.total_deductions || 0)}
                   </span>
                 </div>
+                {selectedPayroll.payable_days != null && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 'var(--space-2)' }}>
+                    <span style={{ color: 'var(--text-secondary, #6b7280)' }}>Payable Days / LOP</span>
+                    <span style={{ fontWeight: 500 }}>
+                      {selectedPayroll.payable_days} / {selectedPayroll.calendar_days} days (LOP: {selectedPayroll.lop_days ?? 0}d / {formatCurrency(selectedPayroll.lop_amount || 0)})
+                    </span>
+                  </div>
+                )}
+                {Number(selectedPayroll.overtime_amount || 0) !== 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 'var(--space-2)' }}>
+                    <span style={{ color: 'var(--text-secondary, #6b7280)' }}>Overtime ({selectedPayroll.total_overtime_minutes ?? 0} mins)</span>
+                    <span style={{ fontWeight: 500, color: '#0f766e' }}>+{formatCurrency(selectedPayroll.overtime_amount)}</span>
+                  </div>
+                )}
                 <div style={{ borderTop: '1px solid var(--border-color, #e5e7eb)', margin: 'var(--space-2) 0', paddingTop: 'var(--space-2)', display: 'flex', justifyContent: 'space-between' }}>
                   <span style={{ fontWeight: 600 }}>Net Salary</span>
                   <span style={{ fontWeight: 700, fontSize: '1.125rem', color: 'var(--success-color, #16a34a)' }}>{formatCurrency(selectedPayroll.net_salary)}</span>

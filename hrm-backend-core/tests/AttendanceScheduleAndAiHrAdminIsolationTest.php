@@ -278,10 +278,12 @@ try {
     $ctxHRA = buildRoleScopedAssistantContext($db, $resolveCaller($hrAdminA['user_id']));
     assertTrue(
         in_array('hr_admin_reporting_hierarchy', $ctxHRA['access_scope'] ?? [], true)
-        && (int)($ctxHRA['employees_summary']['total_active_roster'] ?? -1) === 3
+        && (int)($ctxHRA['employees_summary']['total_active_roster'] ?? -1) === 2
+        && (int)($ctxHRA['employees_summary']['total_employees'] ?? -1) === 2
         && !isset($ctxHRA['organization_attendance_today'])
-        && (int)($ctxHRA['hierarchy_attendance_today']['present_today'] ?? -1) === 1,
-        'AI Assistant HR Admin A context scoped to 3 hierarchy employees (1 present, excludes B1)',
+        && (int)($ctxHRA['hierarchy_attendance_today']['present_today'] ?? -1) === 1
+        && isset($ctxHRA['my_today_attendance'], $ctxHRA['my_leave_balances'], $ctxHRA['my_leave_requests_summary']),
+        'AI Assistant HR Admin A context scoped to 2 reportees (1 present, excludes self and B1) while preserving personal my_* context',
         ['status' => 200, 'body' => $ctxHRA]
     );
 
@@ -295,19 +297,46 @@ try {
     );
 
     $ctxSA = buildRoleScopedAssistantContext($db, $resolveCaller($superAdmin['user_id']));
+    $saPrompt = buildHrAssistantSystemPrompt($ctxSA);
     assertTrue(
         in_array('organization_overview', $ctxSA['access_scope'] ?? [], true)
+        && !empty($ctxSA['hierarchy_scope_note'])
+        && stripos((string)$ctxSA['hierarchy_scope_note'], 'organization-wide') !== false
         && (int)($ctxSA['employees_summary']['total_active_roster'] ?? 0) >= 7
-        && isset($ctxSA['organization_attendance_today']),
-        'AI Assistant Super Admin retains organization-wide context',
+        && isset($ctxSA['organization_attendance_today'])
+        && strpos($saPrompt, 'hierarchy_scope_note') !== false
+        && strpos($saPrompt, 'Do NOT introduce unrelated metrics') !== false
+        && strpos($saPrompt, 'ask which two counts they are comparing') !== false
+        && strpos($saPrompt, 'data synchronization problems') !== false
+        && strpos($saPrompt, '0 is a valid count') !== false,
+        'AI Assistant Super Admin retains organization-wide context, hierarchy_scope_note, and grounding rules',
         ['status' => 200, 'body' => $ctxSA]
     );
 
     $ctxHRE = buildRoleScopedAssistantContext($db, $resolveCaller($hrExec['user_id']));
-    assertTrue(in_array('hr_executive_scoped', $ctxHRE['access_scope'] ?? [], true), 'AI Assistant HR Executive retains existing scope');
+    assertTrue(
+        in_array('hr_executive_scoped', $ctxHRE['access_scope'] ?? [], true)
+        && strpos((string)($ctxHRE['hierarchy_scope_note'] ?? ''), 'HR Executive') !== false
+        && stripos((string)($ctxHRE['hierarchy_scope_note'] ?? ''), 'organization-wide') === false,
+        'AI Assistant HR Executive retains existing scope with HR Executive hierarchy note (not Super Admin note)'
+    );
 
     $ctxMgr = buildRoleScopedAssistantContext($db, $resolveCaller($mgrA1['user_id']));
-    assertTrue(in_array('manager_reporting_team', $ctxMgr['access_scope'] ?? [], true), 'AI Assistant Manager retains reporting team scope');
+    assertTrue(
+        in_array('manager_reporting_team', $ctxMgr['access_scope'] ?? [], true)
+        && isset($ctxMgr['hierarchy_scope_note'])
+        && stripos((string)$ctxMgr['hierarchy_scope_note'], 'organization-wide') === false
+        && isset($ctxMgr['employees_summary']['total_reportees'], $ctxMgr['my_team_summary']['team_absent_today'], $ctxMgr['team_leave_summary']['pending_my_approval']),
+        'AI Assistant Manager retains reporting team scope with Manager hierarchy note and scoped summaries'
+    );
+
+    $ctxEmp = buildRoleScopedAssistantContext($db, $resolveCaller($empA2['user_id']));
+    assertTrue(
+        in_array('employee_self_service_only', $ctxEmp['access_scope'] ?? [], true)
+        && !isset($ctxEmp['employees_summary'])
+        && isset($ctxEmp['my_today_attendance'], $ctxEmp['my_attendance_summary'], $ctxEmp['my_leave_balances'], $ctxEmp['my_leave_requests_summary'], $ctxEmp['my_recent_leave_requests']),
+        'AI Assistant Employee retains self-service only scope with personal attendance and leave context'
+    );
 } finally {
     proc_terminate($serverProc);
     @proc_close($serverProc);

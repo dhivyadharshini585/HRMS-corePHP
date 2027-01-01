@@ -39,7 +39,7 @@ export default function Documents() {
       if (selectedEmployeeId) params.employee_id = selectedEmployeeId;
 
       const data = await getDocuments(params);
-      setDocuments(Array.isArray(data) ? data : []);
+      setDocuments(Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : []));
     } catch (err) {
       console.error(err);
       setError(err.response?.data?.message || 'Failed to load documents.');
@@ -110,7 +110,7 @@ export default function Documents() {
             Securely store, view, and manage sensitive employee documents
           </p>
         </div>
-        {hasPermission('documents.create') && (
+        {(hasPermission('documents.create') || hasRole('Manager')) && (
           <button className="btn-primary" onClick={() => setIsUploadModalOpen(true)}>
             + Upload Document
           </button>

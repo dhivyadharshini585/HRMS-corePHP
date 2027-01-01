@@ -10,23 +10,35 @@ require_once __DIR__ . '/core/Auth.php';
 Router::get('/api/holidays', function() {
     Auth::authenticate();
     $db = Database::getConnection();
-    
-    // Support year filtering, otherwise current year
-    $year = $_GET['year'] ?? date('Y');
-    
-    $stmt = $db->prepare("
-        SELECT * FROM holidays 
-        WHERE YEAR(holiday_date) = ?
-        ORDER BY holiday_date ASC
-    ");
-    $stmt->execute([$year]);
+
+    $rawYear = isset($_GET['year']) ? trim((string)$_GET['year']) : '';
+    if ($rawYear === '' || strtolower($rawYear) === 'all') {
+        $stmt = $db->prepare("
+            SELECT * FROM holidays
+            ORDER BY holiday_date ASC
+        ");
+        $stmt->execute();
+    } else {
+        if (!preg_match('/^\d{4}$/', $rawYear)) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Validation error', 'errors' => ['year' => ['Invalid year parameter']]]);
+            return;
+        }
+        $stmt = $db->prepare("
+            SELECT * FROM holidays
+            WHERE YEAR(holiday_date) = ?
+            ORDER BY holiday_date ASC
+        ");
+        $stmt->execute([(int)$rawYear]);
+    }
+
     $holidays = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    
+
     // Convert is_active to boolean for JSON response
     foreach ($holidays as &$holiday) {
         $holiday['is_active'] = (bool)$holiday['is_active'];
     }
-    
+
     echo json_encode(['data' => $holidays]);
 });
 

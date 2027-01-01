@@ -384,16 +384,7 @@ Router::post('/api/team-requests', function() {
 
     $errors = [];
 
-    if (!$isHrOrAdmin) {
-        if (!empty($input['department_id']) && (int)$input['department_id'] !== (int)$emp['department_id']) {
-            http_response_code(403);
-            echo json_encode(['message' => 'Managers can only submit requests for their own department']);
-            exit;
-        }
-        $departmentId = (int)$emp['department_id'];
-    } else {
-        $departmentId = !empty($input['department_id']) ? (int)$input['department_id'] : (int)$emp['department_id'];
-    }
+    $departmentId = !empty($input['department_id']) ? (int)$input['department_id'] : (int)$emp['department_id'];
 
     if (empty($departmentId)) {
         $errors['department_id'] = 'Department is required';

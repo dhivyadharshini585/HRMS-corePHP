@@ -480,9 +480,11 @@ Router::get('/api/candidates', function() {
     $search = $_GET['search'] ?? null;
     
     $query = "
-        SELECT c.*, j.title as job_title, j.job_code
+        SELECT c.*, j.title as job_title, j.job_code,
+               j.department_id as job_department_id, d.name as job_department_name
         FROM candidates c
         LEFT JOIN job_openings j ON c.job_opening_id = j.id
+        LEFT JOIN departments d ON j.department_id = d.id
         WHERE c.deleted_at IS NULL
     ";
     
@@ -501,7 +503,18 @@ Router::get('/api/candidates', function() {
     $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
     $data = array_map(function($row) {
-        $row['job_opening'] = $row['job_title'] ? ['id' => $row['job_opening_id'], 'title' => $row['job_title'], 'job_code' => $row['job_code']] : null;
+        $row['full_name'] = trim(($row['first_name'] ?? '') . ' ' . ($row['last_name'] ?? ''));
+        $jobDeptId = $row['job_department_id'] !== null ? (int)$row['job_department_id'] : null;
+        $row['job_opening'] = $row['job_title'] ? [
+            'id' => $row['job_opening_id'],
+            'title' => $row['job_title'],
+            'job_code' => $row['job_code'],
+            'department_id' => $jobDeptId,
+            'department' => $jobDeptId !== null ? [
+                'id' => $jobDeptId,
+                'name' => $row['job_department_name']
+            ] : null
+        ] : null;
         $row['resume'] = $row['resume_path'] ? [
             'exists' => true,
             'original_name' => $row['resume_original_name'],
@@ -921,6 +934,72 @@ Router::get('/api/candidates/{id}/status-history', function($id) {
 // INTERVIEWS
 // ==========================================
 
+if (!function_exists('notifyAssignedInterviewer')) {
+    /**
+     * Sends an in-app notification to the assigned interviewer's linked user account.
+     * Resolves employee_id -> user_id via employees table and never confuses the two.
+     */
+    function notifyAssignedInterviewer(PDO $db, int $interviewId, string $eventType): bool {
+        if ($interviewId <= 0 || !function_exists('createUserNotification')) {
+            return false;
+        }
+
+        $stmt = $db->prepare("
+            SELECT i.id, i.interviewer_employee_id, i.interview_round, i.scheduled_at, i.mode, i.status,
+                   c.first_name AS cand_fn, c.last_name AS cand_ln,
+                   j.title AS job_title, j.job_code,
+                   e.user_id AS interviewer_user_id
+            FROM interviews i
+            LEFT JOIN candidates c ON i.candidate_id = c.id
+            LEFT JOIN job_openings j ON i.job_opening_id = j.id
+            LEFT JOIN employees e ON i.interviewer_employee_id = e.id AND e.deleted_at IS NULL
+            WHERE i.id = :id AND i.deleted_at IS NULL
+            LIMIT 1
+        ");
+        $stmt->execute(['id' => $interviewId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row || empty($row['interviewer_user_id'])) {
+            return false;
+        }
+
+        $targetUserId = (int)$row['interviewer_user_id'];
+        $candName = trim(($row['cand_fn'] ?? '') . ' ' . ($row['cand_ln'] ?? '')) ?: 'Candidate';
+        $jobLabel = !empty($row['job_title'])
+            ? trim($row['job_title'] . (!empty($row['job_code']) ? " ({$row['job_code']})" : ''))
+            : 'Job Opening';
+        $round = (int)($row['interview_round'] ?? 1);
+        $when = !empty($row['scheduled_at']) ? $row['scheduled_at'] : 'TBD';
+        $mode = !empty($row['mode']) ? $row['mode'] : 'Online';
+
+        if ($eventType === 'interview_rescheduled') {
+            $title = 'Interview Rescheduled';
+            $message = "Interview Round {$round} with {$candName} for {$jobLabel} has been rescheduled to {$when} ({$mode}).";
+        } elseif ($eventType === 'interview_cancelled') {
+            $title = 'Interview Cancelled';
+            $message = "Interview Round {$round} with {$candName} for {$jobLabel} scheduled on {$when} ({$mode}) has been cancelled.";
+        } else {
+            $eventType = 'interview_assigned';
+            $title = 'New Interview Assigned';
+            $message = "You are assigned to Interview Round {$round} with {$candName} for {$jobLabel} on {$when} ({$mode}).";
+        }
+
+        return createUserNotification(
+            $db,
+            $targetUserId,
+            $eventType,
+            $title,
+            $message,
+            '/interviews',
+            [
+                'interview_id' => $interviewId,
+                'interviewer_employee_id' => (int)$row['interviewer_employee_id'],
+                'scheduled_at' => $row['scheduled_at'],
+                'status' => $row['status'],
+            ]
+        );
+    }
+}
+
 Router::get('/api/interviews', function() {
     $db = Database::getConnection();
     $caller = requireRecruitmentPermission($db, 'recruitment.interviews.view', 'Unauthorized: You do not have permission to view interviews.');
@@ -947,6 +1026,7 @@ Router::get('/api/interviews', function() {
     $query = "
         SELECT i.*, 
                c.first_name as candidate_first_name, c.last_name as candidate_last_name,
+               c.candidate_code as candidate_code, c.email as candidate_email,
                j.title as job_title, j.job_code,
                e.first_name as interviewer_first_name, e.last_name as interviewer_last_name
         FROM interviews i
@@ -978,7 +1058,14 @@ Router::get('/api/interviews', function() {
     $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
     $data = array_map(function($row) {
-        $row['candidate'] = $row['candidate_first_name'] ? ['id' => $row['candidate_id'], 'first_name' => $row['candidate_first_name'], 'last_name' => $row['candidate_last_name']] : null;
+        $row['candidate'] = $row['candidate_first_name'] ? [
+            'id' => $row['candidate_id'],
+            'first_name' => $row['candidate_first_name'],
+            'last_name' => $row['candidate_last_name'],
+            'full_name' => trim(($row['candidate_first_name'] ?? '') . ' ' . ($row['candidate_last_name'] ?? '')),
+            'candidate_code' => $row['candidate_code'],
+            'email' => $row['candidate_email']
+        ] : null;
         $row['job_opening'] = $row['job_title'] ? ['id' => $row['job_opening_id'], 'title' => $row['job_title'], 'job_code' => $row['job_code']] : null;
         $row['interviewer'] = $row['interviewer_first_name'] ? ['id' => $row['interviewer_employee_id'], 'first_name' => $row['interviewer_first_name'], 'last_name' => $row['interviewer_last_name']] : null;
         return $row;
@@ -1002,6 +1089,7 @@ Router::get('/api/interviews/{id}', function($id) {
     $stmt = $db->prepare("
         SELECT i.*, 
                c.first_name as candidate_first_name, c.last_name as candidate_last_name,
+               c.candidate_code as candidate_code, c.email as candidate_email,
                j.title as job_title, j.job_code,
                e.first_name as interviewer_first_name, e.last_name as interviewer_last_name
         FROM interviews i
@@ -1026,7 +1114,14 @@ Router::get('/api/interviews/{id}', function($id) {
         return;
     }
     
-    $interview['candidate'] = $interview['candidate_first_name'] ? ['id' => $interview['candidate_id'], 'first_name' => $interview['candidate_first_name'], 'last_name' => $interview['candidate_last_name']] : null;
+    $interview['candidate'] = $interview['candidate_first_name'] ? [
+        'id' => $interview['candidate_id'],
+        'first_name' => $interview['candidate_first_name'],
+        'last_name' => $interview['candidate_last_name'],
+        'full_name' => trim(($interview['candidate_first_name'] ?? '') . ' ' . ($interview['candidate_last_name'] ?? '')),
+        'candidate_code' => $interview['candidate_code'],
+        'email' => $interview['candidate_email']
+    ] : null;
     $interview['job_opening'] = $interview['job_title'] ? ['id' => $interview['job_opening_id'], 'title' => $interview['job_title'], 'job_code' => $interview['job_code']] : null;
     $interview['interviewer'] = $interview['interviewer_first_name'] ? ['id' => $interview['interviewer_employee_id'], 'first_name' => $interview['interviewer_first_name'], 'last_name' => $interview['interviewer_last_name']] : null;
     
@@ -1055,6 +1150,14 @@ Router::post('/api/interviews', function() {
         return;
     }
     
+    $allowedStatuses = ['Scheduled', 'Ongoing', 'Completed', 'Cancelled', 'Rescheduled'];
+    $status = $input['status'] ?? 'Scheduled';
+    if (!in_array($status, $allowedStatuses, true)) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Invalid interview status.']);
+        return;
+    }
+
     $stmt = $db->prepare("
         INSERT INTO interviews (
             candidate_id, job_opening_id, interviewer_employee_id, interview_type,
@@ -1077,12 +1180,13 @@ Router::post('/api/interviews', function() {
         'duration' => $input['duration_minutes'] ?? 45,
         'mode' => $input['mode'] ?? 'Online',
         'loc' => $input['location_or_link'] ?? null,
-        'status' => $input['status'] ?? 'Scheduled',
+        'status' => $status,
         'remarks' => $input['remarks'] ?? null,
         'created_by' => $userId
     ]);
     
-    $id = $db->lastInsertId();
+    $id = (int)$db->lastInsertId();
+    notifyAssignedInterviewer($db, $id, 'interview_assigned');
     echo json_encode(['message' => 'Interview scheduled successfully', 'id' => $id]);
 });
 
@@ -1094,7 +1198,7 @@ Router::put('/api/interviews/{id}', function($id) {
     }
     global $input;
 
-    $existingStmt = $db->prepare("SELECT id, interviewer_employee_id FROM interviews WHERE id = :id AND deleted_at IS NULL");
+    $existingStmt = $db->prepare("SELECT id, interviewer_employee_id, scheduled_at, status FROM interviews WHERE id = :id AND deleted_at IS NULL");
     $existingStmt->execute(['id' => $id]);
     $existingInterview = $existingStmt->fetch(PDO::FETCH_ASSOC);
     if (!$existingInterview) {
@@ -1116,6 +1220,13 @@ Router::put('/api/interviews/{id}', function($id) {
             echo json_encode(['message' => $authNew['message'] ?? 'Unauthorized: Interviewer is outside your reporting hierarchy.']);
             return;
         }
+    }
+
+    $allowedStatuses = ['Scheduled', 'Ongoing', 'Completed', 'Cancelled', 'Rescheduled'];
+    if (array_key_exists('status', $input) && !in_array($input['status'], $allowedStatuses, true)) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Invalid interview status.']);
+        return;
     }
     
     $updates = [];
@@ -1140,8 +1251,99 @@ Router::put('/api/interviews/{id}', function($id) {
     $sql = "UPDATE interviews SET " . implode(', ', $updates) . " WHERE id = :id";
     $stmt = $db->prepare($sql);
     $stmt->execute($params);
+
+    $oldIntId = (int)($existingInterview['interviewer_employee_id'] ?? 0);
+    $newIntId = array_key_exists('interviewer_employee_id', $input) ? (int)$input['interviewer_employee_id'] : $oldIntId;
+    $oldStatus = (string)($existingInterview['status'] ?? '');
+    $newStatus = array_key_exists('status', $input) ? (string)$input['status'] : $oldStatus;
+    $oldScheduled = (string)($existingInterview['scheduled_at'] ?? '');
+    $newScheduled = array_key_exists('scheduled_at', $input) ? (string)$input['scheduled_at'] : $oldScheduled;
+
+    if ($newIntId !== $oldIntId && $newStatus !== 'Cancelled') {
+        notifyAssignedInterviewer($db, (int)$id, 'interview_assigned');
+    } elseif ($newStatus === 'Cancelled' && $oldStatus !== 'Cancelled') {
+        notifyAssignedInterviewer($db, (int)$id, 'interview_cancelled');
+    } elseif (
+        ($newStatus === 'Rescheduled' && $oldStatus !== 'Rescheduled')
+        || ($newScheduled !== $oldScheduled && !in_array($newStatus, ['Cancelled', 'Completed'], true))
+    ) {
+        notifyAssignedInterviewer($db, (int)$id, 'interview_rescheduled');
+    }
     
     echo json_encode(['message' => 'Interview updated successfully']);
+});
+
+Router::patch('/api/interviews/{id}/status', function($id) {
+    $db = Database::getConnection();
+    $caller = requireRecruitmentPermission($db, 'recruitment.interviews.view', 'Unauthorized: You do not have permission to update interview status.');
+    if (!$caller) {
+        return;
+    }
+
+    $roles = $caller['roles'] ?? [];
+    if (!empty($caller['role']) && !in_array($caller['role'], $roles, true)) {
+        $roles[] = $caller['role'];
+    }
+    $eligibleRoles = ['Super Admin', 'HR Admin', 'HR Executive', 'Manager'];
+    if (empty(array_intersect($roles, $eligibleRoles))) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: Your role cannot update interview status.']);
+        return;
+    }
+
+    global $input;
+    $toStatus = trim((string)($input['status'] ?? ''));
+    if (!in_array($toStatus, ['Ongoing', 'Completed'], true)) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Invalid target status. Allowed interviewer transitions: Ongoing, Completed.']);
+        return;
+    }
+
+    $stmt = $db->prepare("SELECT id, interviewer_employee_id, status FROM interviews WHERE id = :id AND deleted_at IS NULL");
+    $stmt->execute(['id' => $id]);
+    $interview = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$interview) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Interview not found']);
+        return;
+    }
+
+    $isSuperAdmin = in_array('Super Admin', $roles, true);
+    if (!$isSuperAdmin) {
+        $userId = (int)($caller['user_id'] ?? $caller['id'] ?? 0);
+        $callerEmpId = !empty($caller['employee_id'])
+            ? (int)$caller['employee_id']
+            : (function_exists('getLoggedInEmployeeId') ? (int)getLoggedInEmployeeId($userId, $db) : 0);
+        if ($callerEmpId <= 0 || (int)($interview['interviewer_employee_id'] ?? 0) !== $callerEmpId) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Only the assigned interviewer can update this interview status.']);
+            return;
+        }
+    }
+
+    $currentStatus = (string)($interview['status'] ?? '');
+    $allowedTransitions = [
+        'Scheduled'   => ['Ongoing'],
+        'Rescheduled' => ['Ongoing'],
+        'Ongoing'     => ['Completed'],
+    ];
+    if (!isset($allowedTransitions[$currentStatus]) || !in_array($toStatus, $allowedTransitions[$currentStatus], true)) {
+        http_response_code(422);
+        echo json_encode(['message' => "Invalid status transition from '{$currentStatus}' to '{$toStatus}'."]);
+        return;
+    }
+
+    $upd = $db->prepare("UPDATE interviews SET status = :status, updated_at = NOW() WHERE id = :id AND deleted_at IS NULL");
+    $upd->execute(['status' => $toStatus, 'id' => $id]);
+
+    echo json_encode([
+        'message' => 'Interview status updated successfully',
+        'data' => [
+            'id' => (int)$id,
+            'previous_status' => $currentStatus,
+            'status' => $toStatus,
+        ],
+    ]);
 });
 
 Router::delete('/api/interviews/{id}', function($id) {
@@ -1418,17 +1620,20 @@ Router::get('/api/offer-letters', function() {
         return;
     }
     
-    $status = $_GET['offer_status'] ?? null;
+    $status = $_GET['offer_status'] ?? ($_GET['status'] ?? null);
     $candidateId = $_GET['candidate_id'] ?? null;
     
     $query = "
         SELECT o.*, 
+               c.candidate_code as candidate_code, c.email as candidate_email,
                c.first_name as candidate_first_name, c.last_name as candidate_last_name,
-               j.title as job_title, d.name as department_name
+               j.title as job_title, j.department_id as job_department_id,
+               d.name as department_name, jd.name as job_department_name
         FROM offer_letters o
         LEFT JOIN candidates c ON o.candidate_id = c.id
         LEFT JOIN job_openings j ON o.job_opening_id = j.id
         LEFT JOIN departments d ON o.department_id = d.id
+        LEFT JOIN departments jd ON j.department_id = jd.id
         WHERE o.deleted_at IS NULL
     ";
     
@@ -1443,9 +1648,29 @@ Router::get('/api/offer-letters', function() {
     $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
     $data = array_map(function($row) {
-        $row['candidate'] = $row['candidate_first_name'] ? ['id' => $row['candidate_id'], 'first_name' => $row['candidate_first_name'], 'last_name' => $row['candidate_last_name']] : null;
-        $row['job_opening'] = $row['job_title'] ? ['id' => $row['job_opening_id'], 'title' => $row['job_title']] : null;
-        $row['department'] = $row['department_name'] ? ['id' => $row['department_id'], 'name' => $row['department_name']] : null;
+        $row['candidate'] = $row['candidate_first_name'] ? [
+            'id' => $row['candidate_id'],
+            'candidate_code' => $row['candidate_code'],
+            'first_name' => $row['candidate_first_name'],
+            'last_name' => $row['candidate_last_name'],
+            'email' => $row['candidate_email']
+        ] : null;
+        $jobDeptId = $row['job_department_id'] !== null ? (int)$row['job_department_id'] : null;
+        $row['job_opening'] = $row['job_title'] ? [
+            'id' => $row['job_opening_id'],
+            'title' => $row['job_title'],
+            'department_id' => $jobDeptId,
+            'department' => $jobDeptId !== null ? [
+                'id' => $jobDeptId,
+                'name' => $row['job_department_name']
+            ] : null
+        ] : null;
+        $resolvedDeptId = $row['department_id'] !== null ? (int)$row['department_id'] : $jobDeptId;
+        $resolvedDeptName = $row['department_name'] ?: $row['job_department_name'];
+        $row['department'] = $resolvedDeptName ? [
+            'id' => $resolvedDeptId,
+            'name' => $resolvedDeptName
+        ] : null;
         return $row;
     }, $records);
     
@@ -1465,12 +1690,15 @@ Router::get('/api/offer-letters/{id}', function($id) {
     
     $stmt = $db->prepare("
         SELECT o.*, 
+               c.candidate_code as candidate_code, c.email as candidate_email,
                c.first_name as candidate_first_name, c.last_name as candidate_last_name,
-               j.title as job_title, d.name as department_name
+               j.title as job_title, j.department_id as job_department_id,
+               d.name as department_name, jd.name as job_department_name
         FROM offer_letters o
         LEFT JOIN candidates c ON o.candidate_id = c.id
         LEFT JOIN job_openings j ON o.job_opening_id = j.id
         LEFT JOIN departments d ON o.department_id = d.id
+        LEFT JOIN departments jd ON j.department_id = jd.id
         WHERE o.id = :id AND o.deleted_at IS NULL
     ");
     $stmt->execute(['id' => $id]);
@@ -1482,9 +1710,29 @@ Router::get('/api/offer-letters/{id}', function($id) {
         return;
     }
     
-    $offer['candidate'] = $offer['candidate_first_name'] ? ['id' => $offer['candidate_id'], 'first_name' => $offer['candidate_first_name'], 'last_name' => $offer['candidate_last_name']] : null;
-    $offer['job_opening'] = $offer['job_title'] ? ['id' => $offer['job_opening_id'], 'title' => $offer['job_title']] : null;
-    $offer['department'] = $offer['department_name'] ? ['id' => $offer['department_id'], 'name' => $offer['department_name']] : null;
+    $offer['candidate'] = $offer['candidate_first_name'] ? [
+        'id' => $offer['candidate_id'],
+        'candidate_code' => $offer['candidate_code'],
+        'first_name' => $offer['candidate_first_name'],
+        'last_name' => $offer['candidate_last_name'],
+        'email' => $offer['candidate_email']
+    ] : null;
+    $jobDeptId = $offer['job_department_id'] !== null ? (int)$offer['job_department_id'] : null;
+    $offer['job_opening'] = $offer['job_title'] ? [
+        'id' => $offer['job_opening_id'],
+        'title' => $offer['job_title'],
+        'department_id' => $jobDeptId,
+        'department' => $jobDeptId !== null ? [
+            'id' => $jobDeptId,
+            'name' => $offer['job_department_name']
+        ] : null
+    ] : null;
+    $resolvedDeptId = $offer['department_id'] !== null ? (int)$offer['department_id'] : $jobDeptId;
+    $resolvedDeptName = $offer['department_name'] ?: $offer['job_department_name'];
+    $offer['department'] = $resolvedDeptName ? [
+        'id' => $resolvedDeptId,
+        'name' => $resolvedDeptName
+    ] : null;
     
     echo json_encode(['data' => $offer]);
 });
@@ -1497,53 +1745,151 @@ Router::post('/api/offer-letters', function() {
     }
     $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
     global $input;
-    
+
     if (empty($input['candidate_id']) || empty($input['job_opening_id']) || empty($input['offer_date']) || empty($input['joining_date']) || empty($input['salary_amount']) || empty($input['designation'])) {
         http_response_code(400);
         echo json_encode(['message' => 'Missing required fields']);
         return;
     }
-    
+
+    $candidateId = filter_var($input['candidate_id'], FILTER_VALIDATE_INT);
+    $jobOpeningId = filter_var($input['job_opening_id'], FILTER_VALIDATE_INT);
+    if ($candidateId === false || $candidateId <= 0 || $jobOpeningId === false || $jobOpeningId <= 0) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Valid candidate_id and job_opening_id are required.']);
+        return;
+    }
+
+    $candStmt = $db->prepare("SELECT id FROM candidates WHERE id = :id AND deleted_at IS NULL LIMIT 1");
+    $candStmt->execute(['id' => $candidateId]);
+    if (!$candStmt->fetchColumn()) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Selected candidate does not exist or has been deleted.']);
+        return;
+    }
+
+    $jobStmt = $db->prepare("SELECT id, department_id FROM job_openings WHERE id = :id AND deleted_at IS NULL LIMIT 1");
+    $jobStmt->execute(['id' => $jobOpeningId]);
+    $jobRow = $jobStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$jobRow) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Selected job opening does not exist or has been deleted.']);
+        return;
+    }
+
+    $normalizeOptionalInt = static function ($value, string $field, int $min = 0) {
+        if ($value === null) {
+            return ['ok' => true, 'value' => null];
+        }
+        $trimmed = trim((string)$value);
+        if ($trimmed === '') {
+            return ['ok' => true, 'value' => null];
+        }
+        $parsed = filter_var($trimmed, FILTER_VALIDATE_INT);
+        if ($parsed === false || $parsed < $min) {
+            return ['ok' => false, 'message' => "Invalid integer value for {$field}."];
+        }
+        return ['ok' => true, 'value' => $parsed];
+    };
+
+    $deptNorm = $normalizeOptionalInt($input['department_id'] ?? null, 'department_id', 1);
+    if (!$deptNorm['ok']) {
+        http_response_code(422);
+        echo json_encode(['message' => $deptNorm['message']]);
+        return;
+    }
+    $jobDeptId = $jobRow['department_id'] !== null ? (int)$jobRow['department_id'] : null;
+    if ($deptNorm['value'] === null) {
+        $resolvedDeptId = $jobDeptId;
+    } else {
+        $deptCheck = $db->prepare("SELECT id FROM departments WHERE id = :id LIMIT 1");
+        $deptCheck->execute(['id' => $deptNorm['value']]);
+        if (!$deptCheck->fetchColumn()) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Selected department does not exist.']);
+            return;
+        }
+        if ($jobDeptId !== null && (int)$deptNorm['value'] !== $jobDeptId) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Selected department must match the job opening department.']);
+            return;
+        }
+        $resolvedDeptId = (int)$deptNorm['value'];
+    }
+    $probNorm = $normalizeOptionalInt($input['probation_period_months'] ?? null, 'probation_period_months', 0);
+    if (!$probNorm['ok']) {
+        http_response_code(422);
+        echo json_encode(['message' => $probNorm['message']]);
+        return;
+    }
+    $noticeNorm = $normalizeOptionalInt($input['notice_period_days'] ?? null, 'notice_period_days', 0);
+    if (!$noticeNorm['ok']) {
+        http_response_code(422);
+        echo json_encode(['message' => $noticeNorm['message']]);
+        return;
+    }
+
+    $expiryRaw = $input['expiry_date'] ?? null;
+    $expiryDate = ($expiryRaw !== null && trim((string)$expiryRaw) !== '') ? trim((string)$expiryRaw) : null;
+    $workLocation = isset($input['work_location']) && trim((string)$input['work_location']) !== '' ? trim((string)$input['work_location']) : null;
+    $benefits = isset($input['benefits']) && trim((string)$input['benefits']) !== '' ? (string)$input['benefits'] : null;
+    $terms = isset($input['terms_and_conditions']) && trim((string)$input['terms_and_conditions']) !== '' ? (string)$input['terms_and_conditions'] : null;
+
     $offerCode = 'OFF-' . strtoupper(substr(uniqid(), -6));
-    
-    $stmt = $db->prepare("
-        INSERT INTO offer_letters (
-            offer_code, candidate_id, job_opening_id, department_id, offer_date, joining_date, expiry_date,
-            designation, employment_type, work_location, salary_amount, salary_currency, salary_frequency,
-            probation_period_months, notice_period_days, benefits, terms_and_conditions, offer_status,
-            created_by, created_at, updated_at
-        ) VALUES (
-            :code, :can_id, :job_id, :dept_id, :od, :jd, :ed,
-            :des, :type, :loc, :sal, :cur, :freq,
-            :prob, :notice, :ben, :terms, :status,
-            :created_by, NOW(), NOW()
-        )
-    ");
-    
-    $stmt->execute([
-        'code' => $offerCode,
-        'can_id' => $input['candidate_id'],
-        'job_id' => $input['job_opening_id'],
-        'dept_id' => $input['department_id'] ?? null,
-        'od' => $input['offer_date'],
-        'jd' => $input['joining_date'],
-        'ed' => !empty($input['expiry_date']) ? $input['expiry_date'] : null,
-        'des' => $input['designation'],
-        'type' => $input['employment_type'] ?? 'Full-time',
-        'loc' => $input['work_location'] ?? null,
-        'sal' => $input['salary_amount'],
-        'cur' => $input['salary_currency'] ?? 'USD',
-        'freq' => $input['salary_frequency'] ?? 'Annual',
-        'prob' => $input['probation_period_months'] ?? null,
-        'notice' => $input['notice_period_days'] ?? null,
-        'ben' => $input['benefits'] ?? null,
-        'terms' => $input['terms_and_conditions'] ?? null,
-        'status' => $input['offer_status'] ?? 'Draft',
-        'created_by' => $userId
-    ]);
-    
-    $id = $db->lastInsertId();
-    echo json_encode(['message' => 'Offer letter created successfully', 'id' => $id]);
+    $offerStatus = $input['offer_status'] ?? 'Draft';
+
+    try {
+        $stmt = $db->prepare("
+            INSERT INTO offer_letters (
+                offer_code, candidate_id, job_opening_id, department_id, offer_date, joining_date, expiry_date,
+                designation, employment_type, work_location, salary_amount, salary_currency, salary_frequency,
+                probation_period_months, notice_period_days, benefits, terms_and_conditions, offer_status,
+                created_by, created_at, updated_at
+            ) VALUES (
+                :code, :can_id, :job_id, :dept_id, :od, :jd, :ed,
+                :des, :type, :loc, :sal, :cur, :freq,
+                :prob, :notice, :ben, :terms, :status,
+                :created_by, NOW(), NOW()
+            )
+        ");
+
+        $stmt->execute([
+            'code' => $offerCode,
+            'can_id' => $candidateId,
+            'job_id' => $jobOpeningId,
+            'dept_id' => $resolvedDeptId,
+            'od' => $input['offer_date'],
+            'jd' => $input['joining_date'],
+            'ed' => $expiryDate,
+            'des' => $input['designation'],
+            'type' => $input['employment_type'] ?? 'Full-time',
+            'loc' => $workLocation,
+            'sal' => $input['salary_amount'],
+            'cur' => $input['salary_currency'] ?? 'USD',
+            'freq' => $input['salary_frequency'] ?? 'Annual',
+            'prob' => $probNorm['value'],
+            'notice' => $noticeNorm['value'],
+            'ben' => $benefits,
+            'terms' => $terms,
+            'status' => $offerStatus,
+            'created_by' => $userId,
+        ]);
+
+        $id = (int)$db->lastInsertId();
+        echo json_encode([
+            'message' => 'Offer letter created successfully',
+            'id' => $id,
+            'data' => [
+                'id' => $id,
+                'offer_code' => $offerCode,
+                'offer_status' => $offerStatus,
+            ],
+        ]);
+    } catch (Throwable $e) {
+        error_log('Offer letter creation failed: ' . $e->getMessage());
+        http_response_code(500);
+        echo json_encode(['message' => 'Failed to create offer letter. Please verify your input and try again.']);
+    }
 });
 
 Router::put('/api/offer-letters/{id}', function($id) {
@@ -1650,26 +1996,468 @@ function updateOfferStatus($id, $targetStatus, $input, $allowedFromStatuses, $se
     return ['ok' => true, 'candidate_id' => (int)($offer['candidate_id'] ?? 0)];
 }
 
+if (!function_exists('generateOfferLetterPdfContent')) {
+    /**
+     * Generates a multi-page, line-wrapped PDF-1.4 document for an Offer Letter.
+     * Uses WinAnsi Type1 Helvetica & Helvetica-Bold (zero external dependencies).
+     */
+    function generateOfferLetterPdfContent(array $offer): string {
+        if (getenv('OFFER_PDF_SIMULATE_FAIL') === '1') {
+            return '';
+        }
+
+        $normalizeText = static function (string $s): string {
+            $replacements = [
+                '₹' => 'Rs. ',
+                '–' => '-',
+                '—' => '-',
+                '’' => "'",
+                '‘' => "'",
+                '“' => '"',
+                '”' => '"',
+                '•' => '*',
+                "\r\n" => "\n",
+                "\r" => "\n",
+            ];
+            $s = strtr($s, $replacements);
+            return preg_replace('/[^\x20-\x7E\n]/', ' ', $s) ?? '';
+        };
+
+        $esc = static fn(string $s): string => str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $s);
+
+        $currencyRaw = (string)($offer['salary_currency'] ?? 'INR');
+        $currencyDisp = $currencyRaw === '₹' ? 'INR' : $normalizeText($currencyRaw);
+        $salaryFormatted = isset($offer['salary_amount'])
+            ? ($currencyDisp === 'INR' ? 'Rs. ' : $currencyDisp . ' ') . number_format((float)$offer['salary_amount'], 2) . ' (' . $normalizeText((string)($offer['salary_frequency'] ?? 'Annual')) . ')'
+            : 'N/A';
+
+        $blocks = [];
+        $blocks[] = ['type' => 'header', 'text' => 'PEARLO HRMS - OFFICIAL OFFER LETTER'];
+        $blocks[] = ['type' => 'sub', 'text' => 'Offer Reference: ' . $normalizeText((string)($offer['offer_code'] ?? '')) . '   |   Offer Date: ' . $normalizeText((string)($offer['offer_date'] ?? ''))];
+        $blocks[] = ['type' => 'spacer'];
+
+        $blocks[] = ['type' => 'body', 'text' => 'Dear ' . $normalizeText(trim((string)($offer['candidate_name'] ?? 'Candidate'))) . ','];
+        $blocks[] = ['type' => 'body', 'text' => 'We are pleased to offer you employment with our organization under the terms summarized below.'];
+        $blocks[] = ['type' => 'spacer'];
+
+        $blocks[] = ['type' => 'section', 'text' => 'POSITION & COMPENSATION DETAILS'];
+        $details = [
+            'Candidate Name' => trim((string)($offer['candidate_name'] ?? '')),
+            'Job Title' => (string)($offer['job_title'] ?? ''),
+            'Designation' => (string)($offer['designation'] ?? ''),
+            'Department' => (string)($offer['department_name'] ?? ''),
+            'Employment Type' => (string)($offer['employment_type'] ?? 'Full-time'),
+            'Work Location' => (string)($offer['work_location'] ?? ''),
+            'Compensation' => $salaryFormatted,
+            'Joining Date' => (string)($offer['joining_date'] ?? ''),
+            'Offer Valid Until' => (string)($offer['expiry_date'] ?? ''),
+            'Probation Period' => !empty($offer['probation_period_months']) ? ((int)$offer['probation_period_months'] . ' month(s)') : '',
+            'Notice Period' => !empty($offer['notice_period_days']) ? ((int)$offer['notice_period_days'] . ' day(s)') : '',
+        ];
+        foreach ($details as $label => $val) {
+            $cleanVal = trim($normalizeText((string)$val));
+            if ($cleanVal !== '') {
+                $blocks[] = ['type' => 'kv', 'text' => $label . ': ' . $cleanVal];
+            }
+        }
+
+        if (!empty($offer['benefits']) && trim((string)$offer['benefits']) !== '') {
+            $blocks[] = ['type' => 'spacer'];
+            $blocks[] = ['type' => 'section', 'text' => 'BENEFITS'];
+            foreach (explode("\n", $normalizeText((string)$offer['benefits'])) as $para) {
+                $p = trim($para);
+                if ($p !== '') {
+                    $blocks[] = ['type' => 'body', 'text' => $p];
+                }
+            }
+        }
+
+        if (!empty($offer['terms_and_conditions']) && trim((string)$offer['terms_and_conditions']) !== '') {
+            $blocks[] = ['type' => 'spacer'];
+            $blocks[] = ['type' => 'section', 'text' => 'TERMS AND CONDITIONS'];
+            foreach (explode("\n", $normalizeText((string)$offer['terms_and_conditions'])) as $para) {
+                $p = trim($para);
+                if ($p !== '') {
+                    $blocks[] = ['type' => 'body', 'text' => $p];
+                }
+            }
+        }
+
+        $blocks[] = ['type' => 'spacer'];
+        $blocks[] = ['type' => 'body', 'text' => 'Please use the Accept Offer or Reject Offer link in your offer email to confirm your decision.'];
+
+        // Wrap lines into rendered line entries
+        $renderedLines = [];
+        foreach ($blocks as $b) {
+            if ($b['type'] === 'spacer') {
+                $renderedLines[] = ['font' => '/F1', 'size' => 10, 'leading' => 10, 'text' => ''];
+                continue;
+            }
+            $font = in_array($b['type'], ['header', 'section'], true) ? '/F2' : '/F1';
+            $size = $b['type'] === 'header' ? 15 : ($b['type'] === 'section' ? 11.5 : ($b['type'] === 'sub' ? 10 : 10.5));
+            $leading = $b['type'] === 'header' ? 22 : ($b['type'] === 'section' ? 17 : 15);
+            $maxChars = $b['type'] === 'header' ? 58 : ($b['type'] === 'section' ? 70 : 82);
+
+            $wrapped = wordwrap((string)$b['text'], $maxChars, "\n", true);
+            foreach (explode("\n", $wrapped) as $line) {
+                $renderedLines[] = ['font' => $font, 'size' => $size, 'leading' => $leading, 'text' => $line];
+            }
+        }
+
+        // Paginate across multiple pages (Letter 612x792, top=745, bottom=65)
+        $pages = [];
+        $currentPage = [];
+        $y = 745;
+        foreach ($renderedLines as $rl) {
+            if ($y - $rl['leading'] < 65) {
+                $pages[] = $currentPage;
+                $currentPage = [];
+                $y = 745;
+            }
+            $currentPage[] = ['y' => $y] + $rl;
+            $y -= $rl['leading'];
+        }
+        if (!empty($currentPage) || empty($pages)) {
+            $pages[] = $currentPage;
+        }
+
+        $totalPages = count($pages);
+        $objects = [];
+        // 1: Catalog, 2: Pages, 3: F1 Helvetica, 4: F2 Helvetica-Bold
+        $objects[1] = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+        $objects[3] = "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n";
+        $objects[4] = "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n";
+
+        $pageRefs = [];
+        $nextObjId = 5;
+        foreach ($pages as $pIdx => $pLines) {
+            $pageObjId = $nextObjId++;
+            $contentObjId = $nextObjId++;
+            $pageRefs[] = "{$pageObjId} 0 R";
+
+            $streamOps = [];
+            foreach ($pLines as $ln) {
+                if ($ln['text'] === '') {
+                    continue;
+                }
+                $streamOps[] = sprintf("BT %s %.1f Tf 50 %.1f Td (%s) Tj ET", $ln['font'], $ln['size'], $ln['y'], $esc($ln['text']));
+            }
+            $footer = sprintf('PEARLO HRMS | Offer %s | Page %d of %d', $normalizeText((string)($offer['offer_code'] ?? '')), $pIdx + 1, $totalPages);
+            $streamOps[] = sprintf("BT /F1 8.5 Tf 50 38 Td (%s) Tj ET", $esc($footer));
+            $stream = implode("\n", $streamOps);
+
+            $objects[$pageObjId] = "{$pageObjId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {$contentObjId} 0 R /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> >>\nendobj\n";
+            $objects[$contentObjId] = "{$contentObjId} 0 obj\n<< /Length " . strlen($stream) . " >>\nstream\n{$stream}\nendstream\nendobj\n";
+        }
+        $objects[2] = "2 0 obj\n<< /Type /Pages /Kids [" . implode(' ', $pageRefs) . "] /Count {$totalPages} >>\nendobj\n";
+        ksort($objects);
+
+        $pdf = "%PDF-1.4\n";
+        $offsets = [0];
+        foreach ($objects as $objId => $objStr) {
+            $offsets[$objId] = strlen($pdf);
+            $pdf .= $objStr;
+        }
+        $xrefOffset = strlen($pdf);
+        $maxId = max(array_keys($objects));
+        $pdf .= "xref\n0 " . ($maxId + 1) . "\n0000000000 65535 f \n";
+        for ($i = 1; $i <= $maxId; $i++) {
+            $pdf .= sprintf("%010d 00000 n \n", $offsets[$i]);
+        }
+        $pdf .= "trailer\n<< /Size " . ($maxId + 1) . " /Root 1 0 R >>\nstartxref\n{$xrefOffset}\n%%EOF\n";
+        return $pdf;
+    }
+}
+
+if (!function_exists('recordCandidateHiredStatusHistory')) {
+    /**
+     * Atomically updates candidate status to Hired (when not already Hired) and
+     * records a single candidate_status_histories entry without duplicates.
+     */
+    function recordCandidateHiredStatusHistory(PDO $db, int $candidateId, ?int $changedBy, string $remarks): void {
+        if ($candidateId <= 0) {
+            return;
+        }
+        $candStmt = $db->prepare("SELECT status FROM candidates WHERE id = :cid AND deleted_at IS NULL FOR UPDATE");
+        $candStmt->execute(['cid' => $candidateId]);
+        $fromStatus = $candStmt->fetchColumn();
+        if ($fromStatus === false) {
+            return;
+        }
+
+        if ($fromStatus !== 'Hired') {
+            $db->prepare("UPDATE candidates SET status = 'Hired', updated_at = NOW() WHERE id = :cid AND deleted_at IS NULL")
+               ->execute(['cid' => $candidateId]);
+        }
+
+        $dupStmt = $db->prepare("
+            SELECT 1
+            FROM candidate_status_histories
+            WHERE candidate_id = :cid AND to_status = 'Hired' AND COALESCE(remarks, '') = :rem
+            LIMIT 1
+        ");
+        $dupStmt->execute(['cid' => $candidateId, 'rem' => $remarks]);
+        if (!$dupStmt->fetchColumn()) {
+            $db->prepare("
+                INSERT INTO candidate_status_histories (candidate_id, from_status, to_status, changed_by, remarks, changed_at, created_at, updated_at)
+                VALUES (:cid, :from_st, 'Hired', :by_uid, :rem, NOW(), NOW(), NOW())
+            ")->execute([
+                'cid' => $candidateId,
+                'from_st' => (string)$fromStatus,
+                'by_uid' => $changedBy,
+                'rem' => $remarks,
+            ]);
+        }
+    }
+}
+
 Router::patch('/api/offer-letters/{id}/send', function($id) {
     $db = Database::getConnection();
-    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.send', 'Unauthorized: You do not have permission to send offer letters.')) {
+    $caller = requireRecruitmentPermission($db, 'recruitment.offer_letters.send', 'Unauthorized: You do not have permission to send offer letters.');
+    if (!$caller) {
         return;
     }
-    global $input;
-    $res = updateOfferStatus($id, 'Sent', $input, ['Draft'], true, false);
-    if (!$res['ok']) {
-        http_response_code($res['status']);
-        echo json_encode(['message' => $res['message']]);
+    require_once __DIR__ . '/core/MailService.php';
+    $offerId = (int)$id;
+    $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
+
+    // PHASE 1: Short DB transaction to validate, lock, and durably claim dispatch='Pending' (NO SMTP inside transaction)
+    $offer = null;
+    $candidateEmail = '';
+    $pdfContent = '';
+    $pdfFilename = '';
+    $rawAcceptToken = '';
+    $rawRejectToken = '';
+    $acceptHash = '';
+    $rejectHash = '';
+    $expiresAt = '';
+
+    $db->beginTransaction();
+    try {
+        $stmt = $db->prepare("
+            SELECT o.*,
+                   c.id AS cand_id, c.first_name AS cand_first_name, c.last_name AS cand_last_name, c.email AS cand_email,
+                   j.title AS job_title,
+                   d.name AS department_name
+            FROM offer_letters o
+            LEFT JOIN candidates c ON o.candidate_id = c.id AND c.deleted_at IS NULL
+            LEFT JOIN job_openings j ON o.job_opening_id = j.id AND j.deleted_at IS NULL
+            LEFT JOIN departments d ON o.department_id = d.id
+            WHERE o.id = :id AND o.deleted_at IS NULL
+            FOR UPDATE
+        ");
+        $stmt->execute(['id' => $offerId]);
+        $offer = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$offer) {
+            $db->rollBack();
+            http_response_code(404);
+            echo json_encode(['message' => 'Offer letter not found']);
+            return;
+        }
+        if (($offer['offer_status'] ?? '') !== 'Draft') {
+            $db->rollBack();
+            http_response_code(400);
+            echo json_encode(['message' => "Invalid offer status transition from '{$offer['offer_status']}' to 'Sent'."]);
+            return;
+        }
+        if (empty($offer['cand_id'])) {
+            $db->rollBack();
+            http_response_code(422);
+            echo json_encode(['message' => 'Linked candidate does not exist or has been deleted.']);
+            return;
+        }
+
+        $candidateEmail = trim((string)($offer['cand_email'] ?? ''));
+        if ($candidateEmail === '' || !filter_var($candidateEmail, FILTER_VALIDATE_EMAIL)) {
+            $db->rollBack();
+            http_response_code(422);
+            echo json_encode(['message' => 'Candidate email address is missing or invalid. Offer remains in Draft.']);
+            return;
+        }
+
+        $dispStmt = $db->prepare("SELECT id, dispatch_status FROM offer_letter_dispatches WHERE offer_letter_id = :oid FOR UPDATE");
+        $dispStmt->execute(['oid' => $offerId]);
+        $existingDisp = $dispStmt->fetch(PDO::FETCH_ASSOC);
+        if ($existingDisp) {
+            $dStatus = (string)$existingDisp['dispatch_status'];
+            if ($dStatus === 'Pending') {
+                $db->rollBack();
+                http_response_code(409);
+                echo json_encode(['message' => 'Offer letter dispatch is already in progress.']);
+                return;
+            }
+            if ($dStatus === 'Uncertain') {
+                $db->rollBack();
+                http_response_code(409);
+                echo json_encode(['message' => 'Previous email dispatch had an uncertain outcome (possible timeout after provider acceptance). Verify delivery before retrying.']);
+                return;
+            }
+            if ($dStatus === 'Sent') {
+                $db->rollBack();
+                http_response_code(409);
+                echo json_encode(['message' => 'Offer letter email was already accepted by the provider.']);
+                return;
+            }
+        }
+
+        $offer['candidate_name'] = trim((string)($offer['cand_first_name'] ?? '') . ' ' . (string)($offer['cand_last_name'] ?? ''));
+        $pdfContent = generateOfferLetterPdfContent($offer);
+        if ($pdfContent === '' || strpos($pdfContent, '%PDF-') !== 0) {
+            $db->rollBack();
+            http_response_code(500);
+            echo json_encode(['message' => 'Failed to generate Offer Letter PDF. Offer remains in Draft.']);
+            return;
+        }
+
+        if ($existingDisp) {
+            $db->prepare("
+                UPDATE offer_letter_dispatches
+                SET recipient_email = :email, dispatch_status = 'Pending', attempt_count = attempt_count + 1, error_message = NULL, updated_at = NOW()
+                WHERE id = :did
+            ")->execute(['email' => $candidateEmail, 'did' => (int)$existingDisp['id']]);
+        } else {
+            $db->prepare("
+                INSERT INTO offer_letter_dispatches (offer_letter_id, candidate_id, recipient_email, dispatch_status, attempt_count, created_by, created_at, updated_at)
+                VALUES (:oid, :cid, :email, 'Pending', 1, :by_uid, NOW(), NOW())
+            ")->execute([
+                'oid' => $offerId,
+                'cid' => (int)$offer['cand_id'],
+                'email' => $candidateEmail,
+                'by_uid' => $userId > 0 ? $userId : null,
+            ]);
+        }
+
+        $rawAcceptToken = bin2hex(random_bytes(32));
+        $rawRejectToken = bin2hex(random_bytes(32));
+        $acceptHash = hash('sha256', $rawAcceptToken);
+        $rejectHash = hash('sha256', $rawRejectToken);
+        $expiresAt = !empty($offer['expiry_date'])
+            ? trim((string)$offer['expiry_date']) . ' 23:59:59'
+            : date('Y-m-d H:i:s', strtotime('+14 days'));
+        $pdfFilename = sanitizeDownloadFilename('offer_letter_' . ($offer['offer_code'] ?: $offerId) . '.pdf', 'offer_letter.pdf');
+
+        $db->commit();
+    } catch (\Throwable $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        error_log('Offer letter dispatch claim failed: ' . $e->getMessage());
+        http_response_code(500);
+        echo json_encode(['message' => 'Failed to prepare offer letter dispatch.']);
         return;
     }
-    echo json_encode(['message' => 'Offer letter marked as sent']);
+
+    // PHASE 2: Dispatch email OUTSIDE any database transaction
+    $frontendUrl = MailService::getFrontendUrl();
+    $acceptUrl = $frontendUrl . '/offer-response?action=accept&token=' . urlencode($rawAcceptToken);
+    $rejectUrl = $frontendUrl . '/offer-response?action=reject&token=' . urlencode($rawRejectToken);
+
+    $mailRes = MailService::sendOfferLetterEmail($candidateEmail, $offer, $acceptUrl, $rejectUrl, $pdfContent, $pdfFilename);
+    if (empty($mailRes['success'])) {
+        $isUncertain = !empty($mailRes['uncertain']);
+        $nextDispStatus = $isUncertain ? 'Uncertain' : 'Failed';
+        $errTxt = substr((string)($mailRes['error'] ?? 'Mail service unavailable.'), 0, 500);
+        try {
+            $db->prepare("
+                UPDATE offer_letter_dispatches
+                SET dispatch_status = :dst, error_message = :err, updated_at = NOW()
+                WHERE offer_letter_id = :oid
+            ")->execute(['dst' => $nextDispStatus, 'err' => $errTxt, 'oid' => $offerId]);
+        } catch (\Throwable $ex) {
+            error_log('Failed to update dispatch failure status: ' . $ex->getMessage());
+        }
+        http_response_code($isUncertain ? 504 : 502);
+        echo json_encode([
+            'message' => $isUncertain
+                ? 'Offer email dispatch outcome is uncertain (provider timeout). Offer remains Draft; verify before retrying.'
+                : 'Failed to dispatch offer letter email: ' . ($mailRes['error'] ?? 'Mail service unavailable.'),
+        ]);
+        return;
+    }
+
+    // PHASE 3: Short DB transaction after provider acceptance to store tokens and transition Draft -> Sent
+    $db->beginTransaction();
+    try {
+        if (getenv('OFFER_TEST_SIMULATE_POST_SEND_DB_FAIL') === '1') {
+            throw new \RuntimeException('Simulated DB failure after email provider acceptance.');
+        }
+
+        $tokStmt = $db->prepare("
+            INSERT INTO offer_letter_response_tokens (offer_letter_id, candidate_id, action, token_hash, expires_at, created_at, updated_at)
+            VALUES (:oid, :cid, :action, :hash, :exp, NOW(), NOW())
+        ");
+        $tokStmt->execute([
+            'oid' => $offerId,
+            'cid' => (int)$offer['cand_id'],
+            'action' => 'Accept',
+            'hash' => $acceptHash,
+            'exp' => $expiresAt,
+        ]);
+        $tokStmt->execute([
+            'oid' => $offerId,
+            'cid' => (int)$offer['cand_id'],
+            'action' => 'Reject',
+            'hash' => $rejectHash,
+            'exp' => $expiresAt,
+        ]);
+
+        $db->prepare("
+            UPDATE offer_letter_dispatches
+            SET dispatch_status = 'Sent', dispatched_at = NOW(), error_message = NULL, updated_at = NOW()
+            WHERE offer_letter_id = :oid
+        ")->execute(['oid' => $offerId]);
+
+        $updStmt = $db->prepare("
+            UPDATE offer_letters
+            SET offer_status = 'Sent', sent_at = NOW(), updated_at = NOW()
+            WHERE id = :id AND offer_status = 'Draft' AND deleted_at IS NULL
+        ");
+        $updStmt->execute(['id' => $offerId]);
+        if ($updStmt->rowCount() !== 1) {
+            $db->rollBack();
+            $db->prepare("UPDATE offer_letter_dispatches SET dispatch_status = 'Uncertain', error_message = 'Offer status changed concurrently after provider acceptance.', updated_at = NOW() WHERE offer_letter_id = :oid")
+               ->execute(['oid' => $offerId]);
+            http_response_code(409);
+            echo json_encode(['message' => 'Offer letter status changed concurrently after email acceptance.']);
+            return;
+        }
+
+        $db->commit();
+        echo json_encode([
+            'message' => 'Offer letter sent successfully',
+            'data' => [
+                'id' => $offerId,
+                'offer_code' => $offer['offer_code'],
+                'offer_status' => 'Sent',
+            ],
+        ]);
+    } catch (\Throwable $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        error_log('Post-dispatch offer DB commit failed: ' . $e->getMessage());
+        try {
+            $db->prepare("
+                UPDATE offer_letter_dispatches
+                SET dispatch_status = 'Uncertain', error_message = 'Database commit failed after email provider acceptance.', updated_at = NOW()
+                WHERE offer_letter_id = :oid
+            ")->execute(['oid' => $offerId]);
+        } catch (\Throwable $ex) {
+            error_log('Failed to mark dispatch Uncertain: ' . $ex->getMessage());
+        }
+        http_response_code(500);
+        echo json_encode(['message' => 'Email was accepted by provider, but saving offer state failed. Dispatch marked Uncertain to prevent duplicate emails.']);
+    }
 });
 
 Router::patch('/api/offer-letters/{id}/accept', function($id) {
     $db = Database::getConnection();
-    if (!requireRecruitmentPermission($db, 'recruitment.offer_letters.respond', 'Unauthorized: You do not have permission to accept offer letters.')) {
+    $caller = requireRecruitmentPermission($db, 'recruitment.offer_letters.respond', 'Unauthorized: You do not have permission to accept offer letters.');
+    if (!$caller) {
         return;
     }
+    $userId = (int)($caller['id'] ?? $caller['user_id'] ?? 0);
     global $input;
     $db->beginTransaction();
     try {
@@ -1682,8 +2470,7 @@ Router::patch('/api/offer-letters/{id}/accept', function($id) {
         }
         $candidateId = $res['candidate_id'] ?? 0;
         if ($candidateId > 0) {
-            $db->prepare("UPDATE candidates SET status = 'Hired', updated_at = NOW() WHERE id = :cid AND deleted_at IS NULL")
-               ->execute(['cid' => $candidateId]);
+            recordCandidateHiredStatusHistory($db, (int)$candidateId, $userId > 0 ? $userId : null, 'Offer accepted');
         }
         $db->commit();
         echo json_encode(['message' => 'Offer letter accepted']);
@@ -1745,7 +2532,17 @@ Router::get('/api/offer-letters/{id}/download', function($id) {
         return;
     }
     $offerId = (int)$id;
-    $stmt = $db->prepare("SELECT id, offer_code FROM offer_letters WHERE id = :id AND deleted_at IS NULL");
+    $stmt = $db->prepare("
+        SELECT o.*,
+               CONCAT(COALESCE(c.first_name, ''), ' ', COALESCE(c.last_name, '')) AS candidate_name,
+               j.title AS job_title,
+               d.name AS department_name
+        FROM offer_letters o
+        LEFT JOIN candidates c ON o.candidate_id = c.id
+        LEFT JOIN job_openings j ON o.job_opening_id = j.id
+        LEFT JOIN departments d ON o.department_id = d.id
+        WHERE o.id = :id AND o.deleted_at IS NULL
+    ");
     $stmt->execute(['id' => $offerId]);
     $offer = $stmt->fetch(PDO::FETCH_ASSOC);
     if (!$offer) {
@@ -1757,7 +2554,221 @@ Router::get('/api/offer-letters/{id}/download', function($id) {
     header('X-Content-Type-Options: nosniff');
     header('Content-Type: application/pdf');
     header('Content-Disposition: attachment; filename="' . $safeFilename . '"');
-    echo "%PDF-1.4\n% Dummy PDF for offer letter $offerId\n";
+    echo generateOfferLetterPdfContent($offer);
+});
+
+// ==========================================
+// PUBLIC CANDIDATE OFFER RESPONSE ENDPOINTS
+// ==========================================
+
+Router::get('/api/offer-response/verify', function() {
+    $db = Database::getConnection();
+    $rawToken = trim((string)($_GET['token'] ?? ''));
+    $rawAction = strtolower(trim((string)($_GET['action'] ?? '')));
+
+    if ($rawToken === '' || !in_array($rawAction, ['accept', 'reject'], true)) {
+        http_response_code(400);
+        echo json_encode(['valid' => false, 'message' => 'Invalid offer response link.']);
+        return;
+    }
+
+    $expectedAction = $rawAction === 'accept' ? 'Accept' : 'Reject';
+    $tokenHash = hash('sha256', $rawToken);
+
+    $stmt = $db->prepare("
+        SELECT t.action, t.expires_at, t.used_at,
+               o.offer_code, o.offer_status, o.designation, o.salary_amount, o.salary_currency, o.salary_frequency, o.joining_date, o.expiry_date,
+               c.first_name AS cand_first_name, c.last_name AS cand_last_name,
+               j.title AS job_title
+        FROM offer_letter_response_tokens t
+        JOIN offer_letters o ON t.offer_letter_id = o.id AND o.deleted_at IS NULL
+        JOIN candidates c ON t.candidate_id = c.id AND c.deleted_at IS NULL
+        LEFT JOIN job_openings j ON o.job_opening_id = j.id
+        WHERE t.token_hash = :hash
+        LIMIT 1
+    ");
+    $stmt->execute(['hash' => $tokenHash]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if (!$row) {
+        http_response_code(404);
+        echo json_encode(['valid' => false, 'message' => 'This offer response link is invalid.']);
+        return;
+    }
+    if ($row['action'] !== $expectedAction) {
+        http_response_code(400);
+        echo json_encode(['valid' => false, 'message' => 'This link does not match the requested offer action.']);
+        return;
+    }
+    if ($row['used_at'] !== null) {
+        http_response_code(409);
+        echo json_encode(['valid' => false, 'message' => 'This offer response link has already been used.']);
+        return;
+    }
+    if (strtotime((string)$row['expires_at']) < time()) {
+        http_response_code(410);
+        echo json_encode(['valid' => false, 'message' => 'This offer response link has expired.']);
+        return;
+    }
+    if ($row['offer_status'] !== 'Sent') {
+        http_response_code(409);
+        echo json_encode(['valid' => false, 'message' => "This offer is already '{$row['offer_status']}' and can no longer be modified."]);
+        return;
+    }
+
+    echo json_encode([
+        'valid' => true,
+        'action' => $expectedAction,
+        'offer_code' => $row['offer_code'],
+        'candidate_name' => trim((string)$row['cand_first_name'] . ' ' . (string)$row['cand_last_name']),
+        'job_title' => $row['job_title'] ?: $row['designation'],
+        'designation' => $row['designation'],
+        'salary_display' => trim((string)$row['salary_currency'] . ' ' . number_format((float)$row['salary_amount'], 2) . ' (' . (string)$row['salary_frequency'] . ')'),
+        'joining_date' => $row['joining_date'],
+        'expiry_date' => $row['expiry_date'],
+    ]);
+});
+
+Router::post('/api/offer-response/confirm', function() {
+    $db = Database::getConnection();
+    global $input;
+
+    $rawToken = trim((string)($input['token'] ?? ''));
+    $rawAction = strtolower(trim((string)($input['action'] ?? '')));
+    $remarks = isset($input['remarks']) && trim((string)$input['remarks']) !== '' ? trim((string)$input['remarks']) : null;
+
+    if ($rawToken === '' || !in_array($rawAction, ['accept', 'reject'], true)) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Invalid offer response request.']);
+        return;
+    }
+
+    $expectedAction = $rawAction === 'accept' ? 'Accept' : 'Reject';
+    $targetOfferStatus = $expectedAction === 'Accept' ? 'Accepted' : 'Rejected';
+    $tokenHash = hash('sha256', $rawToken);
+
+    $db->beginTransaction();
+    try {
+        $lookupStmt = $db->prepare("SELECT offer_letter_id FROM offer_letter_response_tokens WHERE token_hash = :hash LIMIT 1");
+        $lookupStmt->execute(['hash' => $tokenHash]);
+        $lookupOfferId = $lookupStmt->fetchColumn();
+        if (!$lookupOfferId) {
+            $db->rollBack();
+            http_response_code(404);
+            echo json_encode(['message' => 'This offer response link is invalid.']);
+            return;
+        }
+
+        // Acquire lock on offer_letters first so concurrent Accept/Reject requests serialize without deadlocking on token rows
+        $offerLockStmt = $db->prepare("SELECT id, offer_code, offer_status FROM offer_letters WHERE id = :oid AND deleted_at IS NULL FOR UPDATE");
+        $offerLockStmt->execute(['oid' => (int)$lookupOfferId]);
+        $lockedOffer = $offerLockStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$lockedOffer) {
+            $db->rollBack();
+            http_response_code(404);
+            echo json_encode(['message' => 'This offer response link is invalid.']);
+            return;
+        }
+
+        $stmt = $db->prepare("
+            SELECT t.id AS token_id, t.offer_letter_id, t.candidate_id, t.action, t.expires_at, t.used_at
+            FROM offer_letter_response_tokens t
+            JOIN candidates c ON t.candidate_id = c.id AND c.deleted_at IS NULL
+            WHERE t.token_hash = :hash AND t.offer_letter_id = :oid
+            LIMIT 1
+            FOR UPDATE
+        ");
+        $stmt->execute(['hash' => $tokenHash, 'oid' => (int)$lookupOfferId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row) {
+            $row['offer_code'] = $lockedOffer['offer_code'];
+            $row['offer_status'] = $lockedOffer['offer_status'];
+        }
+
+        if (!$row) {
+            $db->rollBack();
+            http_response_code(404);
+            echo json_encode(['message' => 'This offer response link is invalid.']);
+            return;
+        }
+        if ($row['action'] !== $expectedAction) {
+            $db->rollBack();
+            http_response_code(400);
+            echo json_encode(['message' => 'This link does not match the requested offer action.']);
+            return;
+        }
+        if ($row['used_at'] !== null) {
+            $db->rollBack();
+            http_response_code(409);
+            echo json_encode(['message' => 'This offer response link has already been used.']);
+            return;
+        }
+        if (strtotime((string)$row['expires_at']) < time()) {
+            $db->rollBack();
+            http_response_code(410);
+            echo json_encode(['message' => 'This offer response link has expired.']);
+            return;
+        }
+        if ($row['offer_status'] !== 'Sent') {
+            $db->rollBack();
+            http_response_code(409);
+            echo json_encode(['message' => "This offer is already '{$row['offer_status']}' and can no longer be modified."]);
+            return;
+        }
+
+        $offerId = (int)$row['offer_letter_id'];
+        $candId = (int)$row['candidate_id'];
+        $tokenId = (int)$row['token_id'];
+
+        $consumeStmt = $db->prepare("
+            UPDATE offer_letter_response_tokens
+            SET used_at = NOW(),
+                responded_at = CASE WHEN id = :tid THEN NOW() ELSE responded_at END,
+                updated_at = NOW()
+            WHERE offer_letter_id = :oid AND used_at IS NULL
+        ");
+        $consumeStmt->execute(['tid' => $tokenId, 'oid' => $offerId]);
+
+        $updOfferStmt = $db->prepare("
+            UPDATE offer_letters
+            SET offer_status = :status,
+                responded_at = NOW(),
+                response_remarks = COALESCE(:remarks, response_remarks),
+                updated_at = NOW()
+            WHERE id = :oid AND offer_status = 'Sent' AND deleted_at IS NULL
+        ");
+        $updOfferStmt->execute([
+            'status' => $targetOfferStatus,
+            'remarks' => $remarks,
+            'oid' => $offerId,
+        ]);
+        if ($updOfferStmt->rowCount() !== 1) {
+            $db->rollBack();
+            http_response_code(409);
+            echo json_encode(['message' => 'Offer status was updated concurrently.']);
+            return;
+        }
+
+        if ($targetOfferStatus === 'Accepted') {
+            recordCandidateHiredStatusHistory($db, $candId, null, 'Offer ' . (string)$row['offer_code'] . ' accepted by candidate');
+        }
+
+        $db->commit();
+        echo json_encode([
+            'message' => $targetOfferStatus === 'Accepted'
+                ? 'Thank you! Your offer acceptance has been recorded.'
+                : 'Your offer rejection has been recorded.',
+            'offer_code' => $row['offer_code'],
+            'offer_status' => $targetOfferStatus,
+        ]);
+    } catch (\Throwable $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        error_log('Offer response confirm failed: ' . $e->getMessage());
+        http_response_code(500);
+        echo json_encode(['message' => 'Unable to record offer response.']);
+    }
 });
 
 

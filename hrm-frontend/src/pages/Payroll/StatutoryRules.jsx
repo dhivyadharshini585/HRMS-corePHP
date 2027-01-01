@@ -25,7 +25,8 @@ export default function StatutoryRules() {
   const fetchRules = async () => {
     try {
       const response = await api.get('/payroll/statutory-rules');
-      setRules(response.data);
+      const payload = response?.data;
+      setRules(Array.isArray(payload) ? payload : (Array.isArray(payload?.data) ? payload.data : []));
     } catch (error) {
       console.error('Error fetching rules:', error);
     } finally {
@@ -70,16 +71,26 @@ export default function StatutoryRules() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    const payload = {
+      rule_name: formData.rule_name.trim(),
+      rule_type: formData.rule_type,
+      base_component: formData.rule_type === 'Percentage' ? (formData.base_component || 'Basic Salary') : null,
+      percentage: formData.rule_type === 'Percentage' && formData.percentage !== '' ? Number(formData.percentage) : null,
+      fixed_amount: formData.rule_type === 'Fixed' && formData.fixed_amount !== '' ? Number(formData.fixed_amount) : null,
+      slabs: formData.rule_type === 'Slab' ? formData.slabs : [],
+      effective_from: formData.effective_from,
+      is_active: Boolean(formData.is_active),
+    };
     try {
       if (editingRule) {
-        await api.put(`/payroll/statutory-rules/${editingRule.id}`, formData);
+        await api.put(`/payroll/statutory-rules/${editingRule.id}`, payload);
         notify.success('Statutory rule updated.');
       } else {
-        await api.post('/payroll/statutory-rules', formData);
+        await api.post('/payroll/statutory-rules', payload);
         notify.success('Statutory rule created.');
       }
       setShowModal(false);
-      fetchRules();
+      await fetchRules();
     } catch (error) {
       console.error('Error saving rule:', error);
       notify.error(error.response?.data?.message || 'Failed to save rule. Please check input values.');
@@ -123,9 +134,10 @@ export default function StatutoryRules() {
       } else {
         await api.patch(`/payroll/statutory-rules/${rule.id}/activate`);
       }
-      fetchRules();
+      await fetchRules();
     } catch (error) {
       console.error('Error toggling status:', error);
+      notify.error(error.response?.data?.message || 'Failed to update rule status.');
     }
   };
 

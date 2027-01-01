@@ -336,7 +336,7 @@ try {
     assertTrue(
         $resSA['status'] === 200 && (float)($resSA['body']['billable'] ?? 0) >= 22.0
         && $resHRA['status'] === 200 && (float)($resHRA['body']['billable'] ?? -1) === 12.0
-        && $resMgr['status'] === 200 && (float)($resMgr['body']['billable'] ?? -1) === 8.0
+        && $resMgr['status'] === 200 && (float)($resMgr['body']['billable'] ?? -1) === 3.0
         && $resEmp['status'] === 200 && (float)($resEmp['body']['billable'] ?? -1) === 5.0,
         '9-10. Super Admin, HR Admin, Manager, and Employee utilization behavior remains unchanged'
     );

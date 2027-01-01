@@ -353,6 +353,61 @@ try {
     if ($reqCancelId > 0) $createdRequestIds[] = $reqCancelId;
     $resCancel = apiCall('PUT', "/api/team-requests/$reqCancelId/cancel", $mgrA1['user_id'], ['reason' => 'No longer needed']);
     assertTrue($reqCancelId > 0 && $resCancel['status'] === 200, 'Mgr A1 cancels own request (200)', $resCancel);
+
+    // 9. Cross-department Manager Team Request submission & validation
+    $db->prepare("INSERT INTO departments (name, description, created_at, updated_at) VALUES (?, 'Cross-dept test', NOW(), NOW())")
+        ->execute(["CrossDept $suffix"]);
+    $otherDeptId = (int)$db->lastInsertId();
+
+    $crossPayload = $basePayload("CrossDept Vacancy $suffix");
+    $crossPayload['department_id'] = $otherDeptId;
+    $rCross = apiCall('POST', '/api/team-requests', $mgrA1['user_id'], $crossPayload);
+    $reqCrossId = (int)($rCross['body']['data']['id'] ?? 0);
+    if ($reqCrossId > 0) $createdRequestIds[] = $reqCrossId;
+    assertTrue(
+        $rCross['status'] === 201
+        && $reqCrossId > 0
+        && (int)($rCross['body']['data']['department_id'] ?? 0) === $otherDeptId
+        && (int)($rCross['body']['data']['designation_id'] ?? 0) === $desigId
+        && (int)($rCross['body']['data']['manager_employee_id'] ?? 0) === $mgrA1['employee_id'],
+        'Mgr A1 submits cross-department request (201) with target department_id and own manager_employee_id',
+        $rCross
+    );
+
+    // Invalid department & designation rejected with 422
+    $badDeptPayload = $basePayload("BadDept $suffix");
+    $badDeptPayload['department_id'] = 99999999;
+    $rBadDept = apiCall('POST', '/api/team-requests', $mgrA1['user_id'], $badDeptPayload);
+    assertTrue($rBadDept['status'] === 422, 'Non-existent department_id rejected with 422', $rBadDept);
+
+    $badDesigPayload = $basePayload("BadDesig $suffix");
+    $badDesigPayload['department_id'] = $otherDeptId;
+    $badDesigPayload['designation_id'] = 99999999;
+    $rBadDesig = apiCall('POST', '/api/team-requests', $mgrA1['user_id'], $badDesigPayload);
+    assertTrue($rBadDesig['status'] === 422, 'Non-existent designation_id rejected with 422', $rBadDesig);
+
+    // Cross-department request follows requesting Manager's hierarchy isolation & approval routing
+    assertTrue(
+        apiCall('GET', "/api/team-requests/$reqCrossId", $mgrB1['user_id'])['status'] === 403
+        && apiCall('GET', "/api/team-requests/$reqCrossId", $hrAdminB['user_id'])['status'] === 403
+        && apiCall('GET', "/api/team-requests/$reqCrossId", $mgrA1['user_id'])['status'] === 200
+        && apiCall('GET', "/api/team-requests/$reqCrossId", $hrAdminA['user_id'])['status'] === 200,
+        'Cross-department request preserves requesting Manager ownership and HR Admin hierarchy isolation'
+    );
+
+    // Cross-department request under HR Executive notifies HR Exec & HR Admin A, remains view-only for HR Exec
+    $crossHrePayload = $basePayload("CrossDept HRE $suffix");
+    $crossHrePayload['department_id'] = $otherDeptId;
+    $rCrossHre = apiCall('POST', '/api/team-requests', $subMgrUnderHre['user_id'], $crossHrePayload);
+    $reqCrossHreId = (int)($rCrossHre['body']['data']['id'] ?? 0);
+    if ($reqCrossHreId > 0) $createdRequestIds[] = $reqCrossHreId;
+    assertTrue(
+        $rCrossHre['status'] === 201
+        && apiCall('GET', "/api/team-requests/$reqCrossHreId", $hrExec['user_id'])['status'] === 200
+        && apiCall('PUT', "/api/team-requests/$reqCrossHreId/approve", $hrExec['user_id'], ['remarks' => 'No'])['status'] === 403
+        && apiCall('PUT', "/api/team-requests/$reqCrossHreId/approve", $hrAdminB['user_id'], ['remarks' => 'No'])['status'] === 403,
+        'Cross-department request preserves HR Executive view-only visibility and blocks out-of-hierarchy HR Admin B'
+    );
 } finally {
     proc_terminate($serverProc);
     @proc_close($serverProc);
@@ -381,6 +436,9 @@ try {
     }
     if ($createdDeptId !== null) {
         $db->prepare("DELETE FROM departments WHERE id = ?")->execute([$createdDeptId]);
+    }
+    if (!empty($otherDeptId)) {
+        $db->prepare("DELETE FROM departments WHERE id = ?")->execute([$otherDeptId]);
     }
     @array_map('unlink', glob($tmpDir . DIRECTORY_SEPARATOR . '*'));
     @rmdir($tmpDir);

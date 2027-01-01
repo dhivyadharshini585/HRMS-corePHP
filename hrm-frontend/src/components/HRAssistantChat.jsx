@@ -1,14 +1,43 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { aiService } from '../services/aiService';
+import { useAuthContext } from '../context/AuthContext';
+
+const DEFAULT_WELCOME_MESSAGE = 'Hello! I am your AI HR Assistant. Ask me anything about employees, attendance, candidates, etc.';
+const EMPLOYEE_WELCOME_MESSAGE = 'Hello! I am your AI HR Assistant. You can ask me about your attendance, leave balance, leave requests, holidays, and other personal HR information.';
+const PAYROLL_WELCOME_MESSAGE = 'Hello! I am your AI HR Assistant. You can ask me about the active employee roster count, your personal attendance, your personal leave information, and upcoming company holidays.';
 
 const HRAssistantChat = () => {
+  const { getPrimaryRole } = useAuthContext();
+  const primaryRole = getPrimaryRole();
+  const isEmployee = primaryRole === 'Employee';
+  const isPayrollAdmin = primaryRole === 'Finance/Payroll Admin' || primaryRole === 'Payroll Admin';
+  const welcomeMessage = isEmployee
+    ? EMPLOYEE_WELCOME_MESSAGE
+    : (isPayrollAdmin ? PAYROLL_WELCOME_MESSAGE : DEFAULT_WELCOME_MESSAGE);
+
   const [isOpen, setIsOpen] = useState(false);
   const [messages, setMessages] = useState([
-    { role: 'assistant', content: 'Hello! I am your AI HR Assistant. Ask me anything about employees, attendance, candidates, etc.' }
+    { role: 'assistant', content: welcomeMessage }
   ]);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const messagesEndRef = useRef(null);
+
+  useEffect(() => {
+    setMessages((prev) => {
+      if (
+        prev.length === 1 &&
+        prev[0].role === 'assistant' &&
+        (prev[0].content === DEFAULT_WELCOME_MESSAGE ||
+          prev[0].content === EMPLOYEE_WELCOME_MESSAGE ||
+          prev[0].content === PAYROLL_WELCOME_MESSAGE) &&
+        prev[0].content !== welcomeMessage
+      ) {
+        return [{ role: 'assistant', content: welcomeMessage }];
+      }
+      return prev;
+    });
+  }, [welcomeMessage]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });

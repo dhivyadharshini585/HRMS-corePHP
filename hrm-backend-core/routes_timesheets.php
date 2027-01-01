@@ -63,15 +63,59 @@ if (!function_exists('resolveTimesheetAccessScope')) {
     }
 }
 
+if (!function_exists('resolveTimesheetListingAccessScope')) {
+    /**
+     * Listing-specific scope for GET /api/timesheets:
+     * - Super Admin: org-wide
+     * - HR Admin, HR Executive & Manager: direct + indirect reportees by default; own records when scope=mine
+     * - Employee / Finance/Payroll Admin: self only
+     */
+    function resolveTimesheetListingAccessScope(PDO $db, array $user, string $scopeParam = ''): array {
+        $scope = resolveTimesheetAccessScope($db, $user);
+        if (in_array($scope['type'], ['hr_admin', 'hr_executive', 'manager'], true)) {
+            $callerEmpId = (int)($scope['caller_emp_id'] ?? 0);
+            if ($scopeParam === 'mine') {
+                return [
+                    'type' => 'self',
+                    'caller_emp_id' => $callerEmpId,
+                    'allowed_emp_ids' => $callerEmpId > 0 ? [$callerEmpId] : [],
+                ];
+            }
+            $reporteeIds = array_values(array_filter(
+                array_map('intval', $scope['allowed_emp_ids'] ?? []),
+                fn(int $eid): bool => $eid > 0 && $eid !== $callerEmpId
+            ));
+            $scope['allowed_emp_ids'] = $reporteeIds;
+        }
+        return $scope;
+    }
+}
+
 Router::get('/api/timesheets', function() {
     $user = Auth::user();
     $db = Database::getConnection();
-    $scope = resolveTimesheetAccessScope($db, $user);
+
+    $scopeParam = isset($_GET['scope']) ? trim((string)$_GET['scope']) : '';
+    if ($scopeParam !== '' && $scopeParam !== 'mine') {
+        http_response_code(422);
+        echo json_encode(['message' => 'Validation error', 'errors' => ['scope' => ['Invalid scope parameter']]]);
+        return;
+    }
+
+    $scope = resolveTimesheetListingAccessScope($db, $user, $scopeParam);
 
     $status = $_GET['status'] ?? null;
     $employee_id_filter = $_GET['employee_id'] ?? null;
     $from = $_GET['from'] ?? null;
     $to = $_GET['to'] ?? null;
+
+    if ($scopeParam === 'mine' && $scope['type'] === 'self' && !empty($employee_id_filter) && is_numeric($employee_id_filter)) {
+        if ((int)$employee_id_filter !== (int)$scope['caller_emp_id']) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Cannot request another employee\'s records in personal scope.']);
+            return;
+        }
+    }
 
     if (in_array($scope['type'], ['hr_admin', 'hr_executive', 'manager'], true)) {
         if (!empty($employee_id_filter) && is_numeric($employee_id_filter)) {

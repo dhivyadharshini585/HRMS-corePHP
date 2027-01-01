@@ -1,8 +1,8 @@
 import api from './api';
 
 export const timesheetService = {
-  getTimesheets: async () => {
-    const response = await api.get('/timesheets');
+  getTimesheets: async (params = {}) => {
+    const response = await api.get('/timesheets', { params });
     return response.data.data || response.data; // Handles paginated or non-paginated
   },
   createTimesheet: async (data) => {
@@ -16,8 +16,8 @@ export const timesheetService = {
       ? response.data.data
       : (Array.isArray(response.data) ? response.data : []);
   },
-  getUtilization: async () => {
-    const response = await api.get('/projects-utilization');
+  getUtilization: async (params = {}) => {
+    const response = await api.get('/projects-utilization', { params });
     return response.data;
   }
 };

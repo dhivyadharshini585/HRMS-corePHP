@@ -267,11 +267,22 @@ try {
     $tsIds = array_map(fn($r) => (int)$r['id'], $resTsList['body']['data'] ?? []);
     assertTrue(
         $resTsList['status'] === 200
-        && in_array($tsSelf, $tsIds, true)
+        && !in_array($tsSelf, $tsIds, true)
         && in_array($tsDirA, $tsIds, true)
         && in_array($tsIndA, $tsIds, true)
         && !in_array($tsEmpB, $tsIds, true),
-        '1a. Manager GET /api/timesheets sees self, direct, and indirect reportees only'
+        '1a. Manager Team GET /api/timesheets sees direct and indirect reportees only (excludes self and B)'
+    );
+
+    $resTsMine = apiReq('GET', '/api/timesheets?scope=mine', $mgrA1['token']);
+    $tsMineIds = array_map(fn($r) => (int)$r['id'], $resTsMine['body']['data'] ?? []);
+    assertTrue(
+        $resTsMine['status'] === 200
+        && in_array($tsSelf, $tsMineIds, true)
+        && !in_array($tsDirA, $tsMineIds, true)
+        && !in_array($tsIndA, $tsMineIds, true)
+        && !in_array($tsEmpB, $tsMineIds, true),
+        '1a-mine. Manager My GET /api/timesheets?scope=mine sees own timesheets only'
     );
 
     assertTrue(

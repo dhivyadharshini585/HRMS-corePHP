@@ -13,6 +13,10 @@ export const helpdeskService = {
     const response = await api.patch(`/support-tickets/${id}/status`, { status });
     return response.data;
   },
+  assignTicket: async (id, employeeId) => {
+    const response = await api.patch(`/support-tickets/${id}/assign`, { employee_id: employeeId });
+    return response.data;
+  },
   getStatusCounts: async () => {
     const response = await api.get('/support-tickets-status-counts');
     return response.data;

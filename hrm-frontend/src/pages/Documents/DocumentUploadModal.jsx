@@ -9,7 +9,7 @@ import AlertBanner from '../../components/common/AlertBanner';
 export default function DocumentUploadModal({ isOpen, onClose, onSuccess, defaultEmployeeId }) {
   const { user, hasRole } = useAuthContext();
   
-  const isHRorAdmin = hasRole(['Super Admin', 'HR Admin', 'HR Executive']);
+  const isHRorAdmin = hasRole(['Super Admin', 'HR Admin', 'HR Executive', 'Manager']);
 
   const [employees, setEmployees] = useState([]);
   const [selectedEmployeeId, setSelectedEmployeeId] = useState(defaultEmployeeId || '');

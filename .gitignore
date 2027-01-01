@@ -37,3 +37,8 @@ Thumbs.db
 /scratch_test.php
 /test_delete2.php
 /test_options.php
+
+# Local root backups, node_modules, and storage
+/*_backup.sql
+/node_modules/
+/storage/

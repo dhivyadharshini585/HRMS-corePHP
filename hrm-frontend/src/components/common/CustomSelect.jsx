@@ -1,11 +1,26 @@
 import React, { useState, useRef, useEffect } from 'react';
 import ReactDOM from 'react-dom';
 
-const CustomSelect = ({ children, value, onChange, name, disabled, required, className, style, placeholder }) => {
+const CustomSelect = ({
+  children,
+  value,
+  onChange,
+  name,
+  disabled,
+  required,
+  className,
+  style,
+  placeholder,
+  searchable = false,
+  searchPlaceholder = 'Search...',
+  noMatchesText = 'No matching options found',
+}) => {
   const [isOpen, setIsOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [dropdownPosition, setDropdownPosition] = useState({ top: 0, left: 0, width: 0 });
   const dropdownRef = useRef(null);
   const menuRef = useRef(null);
+  const searchInputRef = useRef(null);
 
   useEffect(() => {
     if (isOpen && dropdownRef.current) {
@@ -16,8 +31,13 @@ const CustomSelect = ({ children, value, onChange, name, disabled, required, cla
         left: rect.left,
         width: rect.width
       });
+      if (searchable) {
+        setTimeout(() => searchInputRef.current?.focus(), 0);
+      }
+    } else if (!isOpen && searchQuery !== '') {
+      setSearchQuery('');
     }
-  }, [isOpen]);
+  }, [isOpen, searchable]);
 
   useEffect(() => {
     const handleClickOutside = (event) => {
@@ -49,8 +69,27 @@ const CustomSelect = ({ children, value, onChange, name, disabled, required, cla
     return opts;
   };
 
+  const getOptionText = (label) => {
+    if (Array.isArray(label)) {
+      return label.map((part) => getOptionText(part)).join('');
+    }
+    if (label === null || label === undefined || typeof label === 'boolean') return '';
+    if (typeof label === 'object' && label.props?.children !== undefined) {
+      return getOptionText(label.props.children);
+    }
+    return String(label);
+  };
+
   const options = extractOptions(children);
   const selectedOption = options.find(opt => String(opt.value) === String(value));
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredOptions = searchable && normalizedQuery !== ''
+    ? options.filter((opt) => {
+        const labelText = getOptionText(opt.label).toLowerCase();
+        const valText = String(opt.value ?? '').toLowerCase();
+        return labelText.includes(normalizedQuery) || valText.includes(normalizedQuery);
+      })
+    : options;
 
   const handleSelect = (opt) => {
     if (opt.disabled) return;
@@ -110,9 +149,64 @@ const CustomSelect = ({ children, value, onChange, name, disabled, required, cla
           boxShadow: '0 8px 20px -2px rgba(18, 52, 90, 0.14)',
           maxHeight: '250px', overflowY: 'auto'
         }}>
+          {searchable && options.length > 0 && (
+            <div
+              style={{
+                position: 'sticky',
+                top: 0,
+                backgroundColor: '#FFFFFF',
+                padding: '0.4rem 0.5rem',
+                borderBottom: '1px solid var(--border-color, #DCE6EC)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+                zIndex: 1,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={searchPlaceholder}
+                aria-label={searchPlaceholder}
+                style={{
+                  width: '100%',
+                  padding: '0.35rem 0.5rem',
+                  fontSize: '0.85rem',
+                  border: '1px solid var(--border-color, #DCE6EC)',
+                  borderRadius: '6px',
+                  outline: 'none',
+                }}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  onClick={() => {
+                    setSearchQuery('');
+                    searchInputRef.current?.focus();
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: '#64748B',
+                    cursor: 'pointer',
+                    fontSize: '0.9rem',
+                    padding: '0.15rem 0.35rem',
+                  }}
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          )}
           {options.length === 0 ? (
             <div style={{ padding: '0.5rem 0.75rem', color: '#64748B', fontSize: '0.85rem' }}>No options available</div>
-          ) : options.map((opt, idx) => (
+          ) : filteredOptions.length === 0 ? (
+            <div style={{ padding: '0.5rem 0.75rem', color: '#64748B', fontSize: '0.85rem' }}>{noMatchesText}</div>
+          ) : filteredOptions.map((opt, idx) => (
             <div
               key={idx}
               style={{

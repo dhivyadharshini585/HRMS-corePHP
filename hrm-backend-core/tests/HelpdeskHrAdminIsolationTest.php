@@ -147,7 +147,7 @@ $createdDesigId = null;
 try {
     $suffix = (string)time() . '_' . rand(100, 999);
     $roleIds = [];
-    foreach (['Super Admin', 'HR Admin', 'Manager', 'Employee'] as $rName) {
+    foreach (['Super Admin', 'HR Admin', 'HR Executive', 'Manager', 'Employee', 'Finance/Payroll Admin'] as $rName) {
         $stmt = $db->prepare("SELECT id FROM roles WHERE name = ? LIMIT 1");
         $stmt->execute([$rName]);
         $rid = $stmt->fetchColumn();
@@ -188,12 +188,15 @@ try {
     };
 
     $superAdmin = $createUserAndEmp('sa', 'Super Admin', null, true);
-    $hrAdminA = $createUserAndEmp('hra', 'HR Admin', null, true);
-    $mgrA1 = $createUserAndEmp('ma1', 'Manager', $hrAdminA['employee_id'], true);
+    $hrAdminA = $createUserAndEmp('hra', 'HR Admin', $superAdmin['employee_id'], true);
+    $hrExecA = $createUserAndEmp('hre', 'HR Executive', $hrAdminA['employee_id'], true);
+    $mgrA1 = $createUserAndEmp('ma1', 'Manager', $hrExecA['employee_id'], true);
     $empA2 = $createUserAndEmp('ea2', 'Employee', $mgrA1['employee_id'], true);
     $hrAdminB = $createUserAndEmp('hrb', 'HR Admin', null, true);
     $empB1 = $createUserAndEmp('eb1', 'Employee', $hrAdminB['employee_id'], true);
+    $finUser = $createUserAndEmp('fin', 'Finance/Payroll Admin', null, true);
     $unlinkedHrAdmin = $createUserAndEmp('uhra', 'HR Admin', null, false);
+    $unlinkedHrExec = $createUserAndEmp('uhre', 'HR Executive', null, false);
 
     // 1. Creation & fallback removal
     $tA2 = apiCall('POST', '/api/support-tickets', $empA2['user_id'], ['problem' => 'Laptop issue', 'category' => 'IT Support', 'priority' => 'High']);
@@ -240,14 +243,201 @@ try {
     $idsEmp = $extractIds($listEmp);
     assertTrue($listEmp['status'] === 200 && in_array($tA2Id, $idsEmp, true) && !in_array($tB1Id, $idsEmp, true), 'Employee A2 sees own tickets only');
 
+    // 2b. HR Executive visibility & status counts
+    $listHre = apiCall('GET', '/api/support-tickets', $hrExecA['user_id']);
+    $idsHre = $extractIds($listHre);
+    $cntHre = apiCall('GET', '/api/support-tickets-status-counts', $hrExecA['user_id']);
+    assertTrue(
+        $listHre['status'] === 200 && in_array($tA2Id, $idsHre, true) && !in_array($tB1Id, $idsHre, true)
+        && $cntHre['status'] === 200 && (int)($cntHre['body']['Total'] ?? -1) === count($idsHre),
+        'HR Executive A sees reportee tickets and matching status counts (excludes B1)'
+    );
+    $listUnlHre = apiCall('GET', '/api/support-tickets', $unlinkedHrExec['user_id']);
+    $cntUnlHre = apiCall('GET', '/api/support-tickets-status-counts', $unlinkedHrExec['user_id']);
+    assertTrue(
+        $listUnlHre['status'] === 200 && empty($listUnlHre['body']['data']) && (int)($cntUnlHre['body']['Total'] ?? -1) === 0,
+        'Unlinked HR Executive fails closed with empty list and zero counts'
+    );
+
     // 3. Status updates & IDOR
     assertTrue(apiCall('PATCH', "/api/support-tickets/$tB1Id/status", $hrAdminA['user_id'], ['status' => 'In Progress'])['status'] === 403, 'HR Admin A blocked from updating B1 unassigned ticket (403)');
     assertTrue(apiCall('PATCH', "/api/support-tickets/$tAssignedId/status", $hrAdminA['user_id'], ['status' => 'In Progress'])['status'] === 200, 'HR Admin A updates ticket assigned to self (200)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tA2Id/status", $hrExecA['user_id'], ['status' => 'In Progress'])['status'] === 200, 'HR Executive A updates indirect reportee ticket (200)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tB1Id/status", $hrExecA['user_id'], ['status' => 'In Progress'])['status'] === 403, 'HR Executive A blocked from updating B1 ticket (403)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tA2Id/status", $mgrA1['user_id'], ['status' => 'Waiting'])['status'] === 200, 'Manager A1 retains status update on reportee ticket (200)');
     assertTrue(apiCall('PATCH', "/api/support-tickets/$tA2Id/status", $hrAdminA['user_id'], ['status' => 'Resolved'])['status'] === 200, 'HR Admin A updates reportee A2 ticket (200)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tA2Id/status", $hrAdminA['user_id'], ['status' => 'BogusStatus'])['status'] === 422, 'Invalid status value rejected with 422');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tA2Id/status", $empA2['user_id'], ['status' => 'Closed'])['status'] === 403, 'Employee A2 blocked from updating own ticket status (403)');
     assertTrue(apiCall('PATCH', "/api/support-tickets/$tB1Id/status", $empA2['user_id'], ['status' => 'Closed'])['status'] === 403, 'Employee A2 blocked from updating B1 ticket by ID (403)');
+
+    $tFin = apiCall('POST', '/api/support-tickets', $finUser['user_id'], ['problem' => 'Payroll access', 'category' => 'IT Support', 'priority' => 'Low']);
+    $tFinId = (int)($tFin['body']['id'] ?? 0);
+    if ($tFinId > 0) $createdTicketIds[] = $tFinId;
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tFinId/status", $finUser['user_id'], ['status' => 'Closed'])['status'] === 403, 'Finance/Payroll Admin blocked from updating own ticket status (403)');
+
+    // 4. Upward reporting-chain notifications (empA2 -> mgrA1 -> hrExecA -> hrAdminA -> superAdmin)
+    $hasTicketNotif = function (int $uid, int $ticketId) use ($db): int {
+        $st = $db->prepare("SELECT COUNT(*) FROM notifications WHERE notifiable_id = ? AND type = 'helpdesk_ticket_submitted' AND data LIKE ?");
+        $st->execute([$uid, '%"ticket_id":' . $ticketId . '%']);
+        return (int)$st->fetchColumn();
+    };
+    assertTrue(
+        $hasTicketNotif($mgrA1['user_id'], $tA2Id) === 1
+        && $hasTicketNotif($hrExecA['user_id'], $tA2Id) === 1
+        && $hasTicketNotif($hrAdminA['user_id'], $tA2Id) === 1
+        && $hasTicketNotif($superAdmin['user_id'], $tA2Id) === 1
+        && $hasTicketNotif($empA2['user_id'], $tA2Id) === 0
+        && $hasTicketNotif($hrAdminB['user_id'], $tA2Id) === 0,
+        'Ticket creation notifies full upward chain (Manager, HR Exec, HR Admin, Super Admin) and excludes submitter & unrelated HR Admin B'
+    );
+
+    // Circular reporting & inactive/unlinked manager safety
+    $db->prepare("UPDATE employees SET manager_id = ? WHERE id = ?")->execute([$empA2['employee_id'], $mgrA1['employee_id']]);
+    $tCycle = apiCall('POST', '/api/support-tickets', $empA2['user_id'], ['problem' => 'Cycle test ticket', 'category' => 'IT Support', 'priority' => 'Low']);
+    $tCycleId = (int)($tCycle['body']['id'] ?? 0);
+    if ($tCycleId > 0) $createdTicketIds[] = $tCycleId;
+    assertTrue($tCycle['status'] === 200 && $tCycleId > 0 && $hasTicketNotif($mgrA1['user_id'], $tCycleId) === 1, 'Circular reporting chain terminates safely without infinite loop');
+    $db->prepare("UPDATE employees SET manager_id = ? WHERE id = ?")->execute([$hrExecA['employee_id'], $mgrA1['employee_id']]);
+
+    // 5. Ticket assignment, reassignment, assigned-employee responsibility & notifications
+    $hasTypedTicketNotif = function (int $uid, string $type, int $ticketId) use ($db): int {
+        $st = $db->prepare("SELECT COUNT(*) FROM notifications WHERE notifiable_id = ? AND type = ? AND data LIKE ?");
+        $st->execute([$uid, $type, '%"ticket_id":' . $ticketId . '%']);
+        return (int)$st->fetchColumn();
+    };
+
+    $tWorkflow = apiCall('POST', '/api/support-tickets', $empA2['user_id'], ['problem' => 'Workflow assign test', 'category' => 'IT Support', 'priority' => 'Medium']);
+    $tWorkflowId = (int)($tWorkflow['body']['id'] ?? 0);
+    if ($tWorkflowId > 0) $createdTicketIds[] = $tWorkflowId;
+    assertTrue($tWorkflow['status'] === 200 && $tWorkflowId > 0, 'Created Open workflow ticket for assignment tests');
+
+    // Creator who is NOT assigned cannot update status even to In Progress
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/status", $empA2['user_id'], ['status' => 'In Progress'])['status'] === 403, 'Unassigned creator Employee blocked from updating own ticket status (403)');
+
+    // Employee & Finance/Payroll Admin cannot assign tickets
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $empA2['user_id'], ['employee_id' => $empA2['employee_id']])['status'] === 403, 'Employee blocked from assigning tickets (403)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $finUser['user_id'], ['employee_id' => $empA2['employee_id']])['status'] === 403, 'Finance/Payroll Admin blocked from assigning tickets (403)');
+
+    // Cross-hierarchy assignment & ticket scope enforcement
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tB1Id/assign", $hrAdminA['user_id'], ['employee_id' => $empB1['employee_id']])['status'] === 403, 'HR Admin A blocked from assigning outside-hierarchy ticket B1 (403)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $hrAdminA['user_id'], ['employee_id' => $empB1['employee_id']])['status'] === 403, 'HR Admin A blocked from assigning ticket to outside-hierarchy employee B1 (403)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $hrExecA['user_id'], ['employee_id' => $empB1['employee_id']])['status'] === 403, 'HR Executive A blocked from assigning ticket to outside-hierarchy employee B1 (403)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $mgrA1['user_id'], ['employee_id' => $empB1['employee_id']])['status'] === 403, 'Manager A1 blocked from assigning ticket to outside-hierarchy employee B1 (403)');
+
+    // Invalid / unlinked / inactive employee validation (422)
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $superAdmin['user_id'], ['employee_id' => 99999999])['status'] === 422, 'Assigning non-existent employee returns 422');
+    $unlinkedEmp = $createUserAndEmp('unlinked_emp', 'Employee', $mgrA1['employee_id'], true);
+    $db->prepare("UPDATE employees SET user_id = NULL WHERE id = ?")->execute([$unlinkedEmp['employee_id']]);
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $superAdmin['user_id'], ['employee_id' => $unlinkedEmp['employee_id']])['status'] === 422, 'Assigning employee without linked user account returns 422');
+
+    // Manager A1 assigns Open ticket within hierarchy -> status becomes Assigned, assigned_agent populated, notification sent
+    $assignMgr = apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $mgrA1['user_id'], ['employee_id' => $empA2['employee_id']]);
+    assertTrue(
+        $assignMgr['status'] === 200
+        && (int)($assignMgr['body']['data']['assigned_to'] ?? 0) === $empA2['user_id']
+        && ($assignMgr['body']['data']['status'] ?? '') === 'Assigned'
+        && (int)($assignMgr['body']['data']['assigned_agent']['id'] ?? 0) === $empA2['user_id']
+        && $hasTypedTicketNotif($empA2['user_id'], 'helpdesk_ticket_assigned', $tWorkflowId) === 1,
+        'Manager A1 assigns Open ticket within hierarchy: status becomes Assigned, assigned_agent returned, and assignee notified'
+    );
+
+    // Assigning same assignee again does not create duplicate assignment notification
+    $assignSame = apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $hrExecA['user_id'], ['employee_id' => $empA2['employee_id']]);
+    assertTrue(
+        $assignSame['status'] === 200 && $hasTypedTicketNotif($empA2['user_id'], 'helpdesk_ticket_assigned', $tWorkflowId) === 1,
+        'Assigning same assignee again does not duplicate helpdesk_ticket_assigned notification'
+    );
+
+    // Assigned Employee can see ticket and update status to In Progress and Resolved, but not Closed (422)
+    $listEmpA2 = apiCall('GET', '/api/support-tickets', $empA2['user_id']);
+    $idsEmpA2 = array_map(fn($r) => (int)$r['id'], $listEmpA2['body']['data'] ?? []);
+    assertTrue($listEmpA2['status'] === 200 && in_array($tWorkflowId, $idsEmpA2, true), 'Assigned Employee sees assigned ticket in listing');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/status", $empA2['user_id'], ['status' => 'In Progress'])['status'] === 200, 'Assigned Employee updates assigned ticket to In Progress (200)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/status", $empA2['user_id'], ['status' => 'Closed'])['status'] === 422, 'Assigned Employee cannot set status to Closed (422)');
+    assertTrue(apiCall('PATCH', "/api/support-tickets/$tWorkflowId/status", $empA2['user_id'], ['status' => 'Resolved'])['status'] === 200, 'Assigned Employee updates assigned ticket to Resolved (200)');
+
+    // Reassigning a Resolved ticket preserves Resolved status (does NOT reset to Assigned) and notifies new assignee
+    $reassignExec = apiCall('PATCH', "/api/support-tickets/$tWorkflowId/assign", $hrExecA['user_id'], ['employee_id' => $mgrA1['employee_id']]);
+    assertTrue(
+        $reassignExec['status'] === 200
+        && (int)($reassignExec['body']['data']['assigned_to'] ?? 0) === $mgrA1['user_id']
+        && ($reassignExec['body']['data']['status'] ?? '') === 'Resolved'
+        && $hasTypedTicketNotif($mgrA1['user_id'], 'helpdesk_ticket_assigned', $tWorkflowId) === 1,
+        'HR Executive A reassigns Resolved ticket within hierarchy: status preserved and new assignee notified'
+    );
+
+    // Status update notification sent to creator & assigned handler (excluding actor)
+    $closeByHrAdmin = apiCall('PATCH', "/api/support-tickets/$tWorkflowId/status", $hrAdminA['user_id'], ['status' => 'Closed']);
+    assertTrue(
+        $closeByHrAdmin['status'] === 200
+        && $hasTypedTicketNotif($empA2['user_id'], 'helpdesk_ticket_status_updated', $tWorkflowId) === 1
+        && $hasTypedTicketNotif($mgrA1['user_id'], 'helpdesk_ticket_status_updated', $tWorkflowId) === 1
+        && $hasTypedTicketNotif($hrAdminA['user_id'], 'helpdesk_ticket_status_updated', $tWorkflowId) === 0,
+        'Status update notifies creator and assigned handler while excluding actor'
+    );
+
+    // Super Admin can assign organization-wide (e.g. ticket B1 -> empB1)
+    $assignSa = apiCall('PATCH', "/api/support-tickets/$tB1Id/assign", $superAdmin['user_id'], ['employee_id' => $empB1['employee_id']]);
+    assertTrue(
+        $assignSa['status'] === 200 && (int)($assignSa['body']['data']['assigned_to'] ?? 0) === $empB1['user_id'],
+        'Super Admin assigns ticket organization-wide (200)'
+    );
+
+    // Finance/Payroll Admin remains blocked from updating status even when ticket is assigned to them
+    $finAssign = apiCall('PATCH', "/api/support-tickets/$tFinId/assign", $superAdmin['user_id'], ['employee_id' => $finUser['employee_id']]);
+    assertTrue(
+        $finAssign['status'] === 200
+        && apiCall('PATCH', "/api/support-tickets/$tFinId/status", $finUser['user_id'], ['status' => 'In Progress'])['status'] === 403,
+        'Finance/Payroll Admin remains blocked from updating status even on assigned ticket (403)'
+    );
+
+    // 6. Helpdesk assignment dropdown employee lookup (/api/employees returns id + user_id with hierarchy isolation)
+    $findEmp = function (array $rows, int $empId): ?array {
+        foreach ($rows as $row) {
+            if ((int)($row['id'] ?? 0) === $empId) return $row;
+        }
+        return null;
+    };
+    $empListSa = apiCall('GET', '/api/employees?per_page=200&employment_status=Active', $superAdmin['user_id']);
+    $saRows = $empListSa['body']['data'] ?? [];
+    $saEmpA2 = $findEmp($saRows, $empA2['employee_id']);
+    $saEmpB1 = $findEmp($saRows, $empB1['employee_id']);
+    $saUnlinked = $findEmp($saRows, $unlinkedEmp['employee_id']);
+    $dropdownEligibleSa = array_values(array_filter($saRows, fn($e) => !empty($e['user_id']) && ($e['employment_status'] ?? '') === 'Active'));
+    assertTrue(
+        $empListSa['status'] === 200
+        && $saEmpA2 !== null && (int)$saEmpA2['id'] === $empA2['employee_id'] && $saEmpA2['user_id'] === $empA2['user_id']
+        && $saEmpB1 !== null && (int)$saEmpB1['id'] === $empB1['employee_id'] && $saEmpB1['user_id'] === $empB1['user_id']
+        && $saUnlinked !== null && array_key_exists('user_id', $saUnlinked) && $saUnlinked['user_id'] === null
+        && $findEmp($dropdownEligibleSa, $empA2['employee_id']) !== null
+        && $findEmp($dropdownEligibleSa, $unlinkedEmp['employee_id']) === null,
+        'Super Admin /api/employees returns id + user_id for linked employees, user_id=null for unlinked, and dropdown filter excludes unlinked'
+    );
+
+    foreach ([
+        ['HR Admin A', $hrAdminA['user_id']],
+        ['HR Executive A', $hrExecA['user_id']],
+        ['Manager A1', $mgrA1['user_id']],
+    ] as [$label, $actorUid]) {
+        $resList = apiCall('GET', '/api/employees?per_page=200&employment_status=Active', $actorUid);
+        $rows = $resList['body']['data'] ?? [];
+        $foundA2 = $findEmp($rows, $empA2['employee_id']);
+        $foundB1 = $findEmp($rows, $empB1['employee_id']);
+        assertTrue(
+            $resList['status'] === 200
+            && $foundA2 !== null && (int)$foundA2['id'] === $empA2['employee_id'] && $foundA2['user_id'] === $empA2['user_id']
+            && $foundB1 === null,
+            "$label /api/employees returns hierarchy-scoped employee with id + user_id and excludes B1"
+        );
+    }
 } finally {
     proc_terminate($serverProc);
     @proc_close($serverProc);
+
+    if (!empty($createdUserIds)) {
+        $inU = implode(',', array_map('intval', $createdUserIds));
+        $db->exec("DELETE FROM notifications WHERE notifiable_id IN ($inU)");
+    }
 
     if (!empty($createdTicketIds)) {
         $in = implode(',', array_map('intval', $createdTicketIds));

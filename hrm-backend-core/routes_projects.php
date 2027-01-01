@@ -152,6 +152,44 @@ if (!function_exists('authorizeProjectMutation')) {
 // PROJECTS CRUD
 // ==========================================
 
+if (!function_exists('notifyProjectManagerAssigned')) {
+    /**
+     * Notify an assigned Project Manager (resolving employees.id -> users.id).
+     * Never throws or blocks project creation/reassignment.
+     */
+    function notifyProjectManagerAssigned(PDO $db, int $managerEmpId, int $callerUserId, int $projectId, string $projectName): void {
+        if ($managerEmpId <= 0 || $projectId <= 0) {
+            return;
+        }
+        if (!function_exists('getNotificationEmployeeUserInfo') || !function_exists('createUserNotification')) {
+            return;
+        }
+        try {
+            $empInfo = getNotificationEmployeeUserInfo($db, $managerEmpId);
+            $targetUserId = (int)($empInfo['user_id'] ?? 0);
+            if ($targetUserId <= 0 || $targetUserId === $callerUserId) {
+                return;
+            }
+            $cleanName = trim($projectName) !== '' ? trim($projectName) : "Project #{$projectId}";
+            createUserNotification(
+                $db,
+                $targetUserId,
+                'project_assigned',
+                'Project Assigned',
+                "You have been assigned as Project Manager for {$cleanName}.",
+                '/projects',
+                [
+                    'project_id'   => $projectId,
+                    'project_name' => $cleanName,
+                    'manager_id'   => $managerEmpId,
+                ]
+            );
+        } catch (\Throwable $e) {
+            error_log('[Projects] Failed project assignment notification for project ' . $projectId . ': ' . $e->getMessage());
+        }
+    }
+}
+
 Router::get('/api/projects', function() {
     $user = Auth::user();
     $db = Database::getConnection();
@@ -326,6 +364,11 @@ Router::post('/api/projects', function() {
     $newRecordStmt->execute([$id]);
     $newRecord = $newRecordStmt->fetch(PDO::FETCH_ASSOC);
 
+    if (!empty($manager_id)) {
+        $callerUserId = (int)($user['user_id'] ?? $user['id'] ?? 0);
+        notifyProjectManagerAssigned($db, (int)$manager_id, $callerUserId, (int)$id, (string)($newRecord['name'] ?? $data['name']));
+    }
+
     http_response_code(201);
     echo json_encode($newRecord);
 });
@@ -474,6 +517,13 @@ Router::put('/api/projects/{id}', function($id) {
     $fetchStmt = $db->prepare("SELECT * FROM projects WHERE id = ?");
     $fetchStmt->execute([$id]);
     $updated = $fetchStmt->fetch(PDO::FETCH_ASSOC);
+
+    $oldManagerId = !empty($existing['manager_id']) ? (int)$existing['manager_id'] : 0;
+    $newManagerId = !empty($manager_id) ? (int)$manager_id : 0;
+    if ($newManagerId > 0 && $newManagerId !== $oldManagerId) {
+        $callerUserId = (int)($user['user_id'] ?? $user['id'] ?? 0);
+        notifyProjectManagerAssigned($db, $newManagerId, $callerUserId, (int)$id, (string)($updated['name'] ?? $name));
+    }
 
     echo json_encode($updated);
 });
@@ -670,9 +720,16 @@ Router::get('/api/projects-utilization', function() {
 
     $scope = resolveProjectsAccessScope($db, $user);
 
+    $scopeParam = isset($_GET['scope']) ? trim((string)$_GET['scope']) : '';
+    if ($scopeParam !== '' && $scopeParam !== 'mine') {
+        http_response_code(422);
+        echo json_encode(['message' => 'Validation error', 'errors' => ['scope' => ['Invalid scope parameter']]]);
+        return;
+    }
+
     $timesheetsTableExists = $db->query("SHOW TABLES LIKE 'timesheets'")->rowCount() > 0;
 
-    if (!$timesheetsTableExists || $scope['mode'] === 'empty') {
+    if (!$timesheetsTableExists || ($scope['mode'] === 'empty' && $scopeParam !== 'mine')) {
         echo json_encode([
             'billable' => 0,
             'non_billable' => 0,
@@ -696,16 +753,33 @@ Router::get('/api/projects-utilization', function() {
 
     $params = [];
 
-    if ($scope['role_group'] === 'hr_admin' || $scope['role_group'] === 'hr_executive') {
-        $teamIds = $scope['team_ids'];
-        $placeholders = implode(',', array_fill(0, count($teamIds), '?'));
-        $sql .= " AND t.employee_id IN ($placeholders)";
-        $params = array_merge($params, $teamIds);
-    } elseif ($scope['role_group'] === 'manager') {
-        $allowedMgrIds = $scope['allowed_manager_ids'];
-        $placeholders = implode(',', array_fill(0, count($allowedMgrIds), '?'));
-        $sql .= " AND p.manager_id IN ($placeholders)";
-        $params = array_merge($params, $allowedMgrIds);
+    if (in_array($scope['role_group'], ['hr_admin', 'hr_executive', 'manager'], true)) {
+        if ($scopeParam === 'mine') {
+            $callerEmpId = (int)($scope['caller_emp_id'] ?? 0);
+            if ($callerEmpId <= 0) {
+                echo json_encode([
+                    'billable' => 0,
+                    'non_billable' => 0,
+                    'projects' => []
+                ]);
+                return;
+            }
+            $sql .= " AND t.employee_id = ?";
+            $params[] = $callerEmpId;
+        } else {
+            $teamIds = array_values(array_unique(array_filter(array_map('intval', $scope['team_ids'] ?? []))));
+            if (empty($teamIds)) {
+                echo json_encode([
+                    'billable' => 0,
+                    'non_billable' => 0,
+                    'projects' => []
+                ]);
+                return;
+            }
+            $placeholders = implode(',', array_fill(0, count($teamIds), '?'));
+            $sql .= " AND t.employee_id IN ($placeholders)";
+            $params = array_merge($params, $teamIds);
+        }
     } elseif ($scope['mode'] === 'self') {
         $sql .= " AND t.employee_id = ?";
         $params[] = $scope['caller_emp_id'];

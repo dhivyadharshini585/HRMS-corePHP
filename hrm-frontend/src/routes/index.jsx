@@ -13,6 +13,7 @@ import ForgotPassword from '../pages/Auth/ForgotPassword';
 import AdminRecovery from '../pages/Auth/AdminRecovery';
 import AdminResetPassword from '../pages/Auth/AdminResetPassword';
 import ResetPassword from '../pages/Auth/ResetPassword';
+import OfferResponse from '../pages/OfferResponse';
 import VerifyRecoveryEmail from '../pages/Auth/VerifyRecoveryEmail';
 import SecuritySettings from '../pages/Settings/SecuritySettings';
 import AttendanceSettings from '../pages/Settings/AttendanceSettings';
@@ -30,6 +31,7 @@ import Designations from '../pages/Designations';
 import DesignationForm from '../pages/Designations/DesignationForm';
 import Attendance from '../pages/Attendance';
 import Leave from '../pages/Leave';
+import Overtime from '../pages/Overtime';
 import Jobs from '../pages/Jobs';
 import TeamRequests from '../pages/TeamRequests';
 import Candidates from '../pages/Candidates';
@@ -78,6 +80,9 @@ export const router = createBrowserRouter([
 
   // Public self-service password reset page (works logged in or logged out)
   { path: ROUTES.RESET_PASSWORD, element: <ResetPassword /> },
+
+  // Public candidate offer response page (token-validated, no HRMS login required)
+  { path: ROUTES.OFFER_RESPONSE, element: <OfferResponse /> },
 
   // Module routes (wrapped in AppLayout and protected)
   {
@@ -177,6 +182,9 @@ export const router = createBrowserRouter([
 
           // LEAVE: all six roles
           { path: ROUTES.LEAVE, element: <Leave /> },
+
+          // OVERTIME: all six roles
+          { path: ROUTES.OVERTIME, element: <Overtime /> },
 
           // ATTENDANCE & LEAVE REPORTS: Super Admin, HR Admin, HR Executive, Manager, Employee (Finance/Payroll Admin excluded)
           {

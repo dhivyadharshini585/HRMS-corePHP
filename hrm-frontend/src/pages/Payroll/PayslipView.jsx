@@ -28,9 +28,14 @@ export default function PayslipView() {
 
   const { payroll } = payslip;
   const { employee } = payroll;
-  const breakdown = Array.isArray(payroll.component_breakdown)
+  const rawBreakdown = Array.isArray(payroll.component_breakdown)
     ? payroll.component_breakdown
     : Object.values(payroll.component_breakdown || {});
+  const breakdown = rawBreakdown.map((c) => ({
+    ...c,
+    name: c.name || c.component_name || 'Component',
+    type: c.type || c.component_type || 'Earning',
+  }));
 
   return (
     <div>
@@ -70,6 +75,51 @@ export default function PayslipView() {
           </div>
         </div>
 
+        {payroll.calendar_days != null && (
+          <div
+            data-testid="payslip-attendance-summary"
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+              gap: 'var(--space-3)',
+              marginBottom: 'var(--space-6)',
+              padding: 'var(--space-4)',
+              backgroundColor: 'var(--bg-surface-hover)',
+              borderRadius: 'var(--radius-md)',
+              border: '1px solid var(--border-color)',
+            }}
+          >
+            <div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Calendar Days</div>
+              <div style={{ fontWeight: 600 }}>{payroll.calendar_days}</div>
+            </div>
+            <div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Payable Days</div>
+              <div style={{ fontWeight: 600 }}>{payroll.payable_days}</div>
+            </div>
+            <div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Paid Leave</div>
+              <div style={{ fontWeight: 600 }}>{payroll.paid_leave_days ?? 0}</div>
+            </div>
+            <div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Unpaid Leave</div>
+              <div style={{ fontWeight: 600 }}>{payroll.unpaid_leave_days ?? 0}</div>
+            </div>
+            <div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Absent Days</div>
+              <div style={{ fontWeight: 600 }}>{payroll.absent_days ?? 0}</div>
+            </div>
+            <div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>LOP Days</div>
+              <div style={{ fontWeight: 600, color: '#dc2626' }}>{payroll.lop_days ?? 0}</div>
+            </div>
+            <div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>LOP Amount</div>
+              <div style={{ fontWeight: 600, color: '#dc2626' }}>₹{parseFloat(payroll.lop_amount || 0).toFixed(2)}</div>
+            </div>
+          </div>
+        )}
+
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-8)', marginBottom: 'var(--space-8)' }}>
           {/* Earnings */}
           <div>
@@ -93,6 +143,12 @@ export default function PayslipView() {
                   <span>₹{(parseFloat(payroll.gross_earnings) - parseFloat(payroll.basic_salary)).toFixed(2)}</span>
                 </div>
               </>
+            )}
+            {parseFloat(payroll.overtime_amount || 0) !== 0 && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', padding: 'var(--space-2)', color: '#0f766e', fontWeight: 500 }}>
+                <span>Overtime Earnings ({payroll.total_overtime_minutes ?? 0} mins)</span>
+                <span>₹{parseFloat(payroll.overtime_amount).toFixed(2)}</span>
+              </div>
             )}
             <div style={{ display: 'flex', justifyContent: 'space-between', padding: 'var(--space-3) var(--space-2)', marginTop: 'var(--space-4)', borderTop: '1px solid var(--border-color)', fontWeight: 700 }}>
               <span>Total Earnings (Gross)</span>

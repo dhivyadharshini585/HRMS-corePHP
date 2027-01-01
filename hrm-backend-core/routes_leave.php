@@ -782,11 +782,29 @@ Router::post('/api/leave-requests', function() {
         return;
     }
 
-    // Calculate number of days if not provided
-    $days = (float)($input['number_of_days'] ?? 0);
-    if ($days <= 0) {
-        $diff = $from->diff($to);
-        $days = (float)($diff->days + 1); // Inclusive
+    $isHalfDay = !empty($input['is_half_day']) ? 1 : 0;
+    $halfDaySession = null;
+    if ($isHalfDay === 1) {
+        if ($input['from_date'] !== $input['to_date']) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Half-day leave can only be applied for a single date.']);
+            return;
+        }
+        $rawSession = trim((string)($input['half_day_session'] ?? 'First Half'));
+        if (!in_array($rawSession, ['First Half', 'Second Half'], true)) {
+            http_response_code(422);
+            echo json_encode(['message' => 'half_day_session must be First Half or Second Half.']);
+            return;
+        }
+        $halfDaySession = $rawSession;
+        $days = 0.5;
+    } else {
+        // Calculate number of days if not provided
+        $days = (float)($input['number_of_days'] ?? 0);
+        if ($days <= 0) {
+            $diff = $from->diff($to);
+            $days = (float)($diff->days + 1); // Inclusive
+        }
     }
 
     
@@ -831,9 +849,9 @@ Router::post('/api/leave-requests', function() {
     // Insert request assigned to the immediate Reporting Manager
     $stmt = $db->prepare("
         INSERT INTO leave_requests (
-            employee_id, leave_type_id, from_date, to_date, number_of_days, reason, status, manager_id, created_at, updated_at
+            employee_id, leave_type_id, from_date, to_date, number_of_days, is_half_day, half_day_session, reason, status, manager_id, created_at, updated_at
         ) VALUES (
-            :emp_id, :type_id, :from, :to, :days, :reason, 'Pending', :manager_id, NOW(), NOW()
+            :emp_id, :type_id, :from, :to, :days, :is_half_day, :half_day_session, :reason, 'Pending', :manager_id, NOW(), NOW()
         )
     ");
     $stmt->execute([
@@ -842,6 +860,8 @@ Router::post('/api/leave-requests', function() {
         'from' => $input['from_date'],
         'to' => $input['to_date'],
         'days' => $days,
+        'is_half_day' => $isHalfDay,
+        'half_day_session' => $halfDaySession,
         'reason' => $input['reason'] ?? '',
         'manager_id' => $firstApprover['id'],
     ]);

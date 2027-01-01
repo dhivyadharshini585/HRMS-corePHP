@@ -264,16 +264,28 @@ try {
     $tsIds = array_map(fn($r) => (int)$r['id'], $resTsList['body']['data'] ?? []);
     assertTrue(
         $resTsList['status'] === 200
-        && in_array($tsSelf, $tsIds, true)
+        && !in_array($tsSelf, $tsIds, true)
         && in_array($tsDirA, $tsIds, true)
         && in_array($tsIndA, $tsIds, true)
         && !in_array($tsEmpB, $tsIds, true),
-        '1a. HR Exec A GET /api/timesheets sees self, direct, and indirect reportees only'
+        '1a. HR Exec A GET /api/timesheets sees direct and indirect reportees only (excludes self and B)'
     );
 
     assertTrue(
         apiReq('GET', "/api/timesheets?employee_id={$empB1['eid']}", $hrExecA['token'])['status'] === 403,
         '1b. HR Exec A ?employee_id=out-of-hierarchy returns 403'
+    );
+
+    $resTsMine = apiReq('GET', '/api/timesheets?scope=mine', $hrExecA['token']);
+    $tsMineIds = array_map(fn($r) => (int)$r['id'], $resTsMine['body']['data'] ?? []);
+    assertTrue(
+        $resTsMine['status'] === 200
+        && in_array($tsSelf, $tsMineIds, true)
+        && !in_array($tsDirA, $tsMineIds, true)
+        && !in_array($tsIndA, $tsMineIds, true)
+        && !in_array($tsEmpB, $tsMineIds, true)
+        && apiReq('GET', "/api/timesheets?scope=mine&employee_id={$directEmpA['eid']}", $hrExecA['token'])['status'] === 403,
+        '1b-mine. HR Exec A ?scope=mine returns own timesheets only and rejects other employee_id (403)'
     );
 
     $resTsZero = apiReq('GET', '/api/timesheets', $zeroHrExec['token']);
@@ -498,14 +510,14 @@ try {
         $resTkts['status'] === 200
         && in_array($tktOwn, $tktIds, true)
         && in_array($tktAsg, $tktIds, true)
-        && !in_array($tktRep, $tktIds, true),
-        '5a. Helpdesk preserved: HR Exec A sees own & assigned tickets only (does NOT expand to reportee tickets)'
+        && in_array($tktRep, $tktIds, true),
+        '5a. Helpdesk: HR Exec A sees own, assigned, and reportee tickets (hierarchy-scoped)'
     );
 
     assertTrue(
         apiReq('PATCH', "/api/support-tickets/$tktAsg/status", $hrExecA['token'], ['status' => 'In Progress'])['status'] === 200
-        && apiReq('PATCH', "/api/support-tickets/$tktRep/status", $hrExecA['token'], ['status' => 'In Progress'])['status'] === 403,
-        '5b. Helpdesk update preserved for assigned ticket (200) and denied for unassigned reportee ticket (403)'
+        && apiReq('PATCH', "/api/support-tickets/$tktRep/status", $hrExecA['token'], ['status' => 'In Progress'])['status'] === 200,
+        '5b. Helpdesk update allowed for assigned ticket (200) and reportee ticket (200)'
     );
 } finally {
     proc_terminate($serverProc);

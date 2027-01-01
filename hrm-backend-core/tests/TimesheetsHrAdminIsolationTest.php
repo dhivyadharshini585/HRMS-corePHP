@@ -231,8 +231,22 @@ try {
     $extractIds = fn(array $res): array => array_map(fn($r) => (int)$r['id'], $res['body']['data'] ?? []);
     $listA = apiCall('GET', '/api/timesheets', $hrAdminA['user_id']);
     $idsA = $extractIds($listA);
-    assertTrue($listA['status'] === 200 && in_array($tsOwnId, $idsA, true) && in_array($tsA1Id, $idsA, true) && in_array($tsA2Id, $idsA, true) && !in_array($tsB1Id, $idsA, true), 'HR Admin A lists own + direct/indirect reportees only', $listA);
+    assertTrue($listA['status'] === 200 && !in_array($tsOwnId, $idsA, true) && in_array($tsA1Id, $idsA, true) && in_array($tsA2Id, $idsA, true) && !in_array($tsB1Id, $idsA, true), 'HR Admin A lists direct/indirect reportees only (excludes self and B1)', $listA);
     assertTrue(apiCall('GET', '/api/timesheets?employee_id=' . $empB1['employee_id'], $hrAdminA['user_id'])['status'] === 403, 'HR Admin A blocked from ?employee_id=B1 (403)');
+
+    $listAMine = apiCall('GET', '/api/timesheets?scope=mine', $hrAdminA['user_id']);
+    $idsAMine = $extractIds($listAMine);
+    assertTrue(
+        $listAMine['status'] === 200
+        && in_array($tsOwnId, $idsAMine, true)
+        && !in_array($tsA1Id, $idsAMine, true)
+        && !in_array($tsA2Id, $idsAMine, true)
+        && !in_array($tsB1Id, $idsAMine, true),
+        'HR Admin A ?scope=mine returns own timesheets only (excludes reportees and B1)',
+        $listAMine
+    );
+    assertTrue(apiCall('GET', '/api/timesheets?scope=mine&employee_id=' . $mgrA1['employee_id'], $hrAdminA['user_id'])['status'] === 403, 'HR Admin A ?scope=mine&employee_id=other returns 403');
+    assertTrue(apiCall('GET', '/api/timesheets?scope=bogus', $hrAdminA['user_id'])['status'] === 422, 'Invalid scope parameter returns 422');
 
     $listU = apiCall('GET', '/api/timesheets', $unlinkedHrAdmin['user_id']);
     assertTrue($listU['status'] === 200 && empty($listU['body']['data']), 'Unlinked HR Admin gets empty timesheets list');
