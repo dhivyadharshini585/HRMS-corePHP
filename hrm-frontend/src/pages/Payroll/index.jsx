@@ -2,6 +2,7 @@ import React, { useState, useEffect, useContext } from 'react';
 import { getPayrolls, approvePayroll, generatePayslip } from '../../services/payrollService';
 import SalaryStructures from './SalaryStructures';
 import PayrollProcessing from './PayrollProcessing';
+import PayrollSettings from './PayrollSettings';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ROUTES } from '../../constants/routes';
 import { AuthContext } from '../../context/AuthContext';
@@ -139,21 +140,25 @@ function Payroll() {
           <IconBarChart width="18" height="18" />
           Payroll Reports
         </Link>
-        {user?.roles?.some(r => ['Super Admin', 'Finance / Payroll Admin', 'Finance/Payroll Admin'].includes(r)) && (
-          <Link
-            to={ROUTES.PAYROLL_STATUTORY_RULES}
-            className="tab-btn"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-2)', textDecoration: 'none' }}
-          >
-            <IconSettings width="18" height="18" />
-            Statutory Rules
-          </Link>
+        {user?.roles?.some(r => ['Super Admin', 'Finance / Payroll Admin', 'Finance/Payroll Admin', 'Payroll Admin'].includes(r)) && (
+          <>
+            {renderTabButton('settings', 'Overtime Settings', <IconSettings width="18" height="18" />)}
+            <Link
+              to={ROUTES.PAYROLL_STATUTORY_RULES}
+              className="tab-btn"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-2)', textDecoration: 'none' }}
+            >
+              <IconSettings width="18" height="18" />
+              Statutory Rules
+            </Link>
+          </>
         )}
       </div>
 
       {/* Tab Contents */}
       {activeTab === 'structures' && <SalaryStructures />}
       {activeTab === 'processing' && <PayrollProcessing onProcessed={fetchPayrolls} />}
+      {activeTab === 'settings' && user?.roles?.some(r => ['Super Admin', 'Finance / Payroll Admin', 'Finance/Payroll Admin', 'Payroll Admin'].includes(r)) && <PayrollSettings />}
 
       {activeTab === 'dashboard' && (
         <div className="detail-card">

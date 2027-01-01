@@ -70,6 +70,7 @@ $cfg = [
 
 $routerCode = '<?php
 $cfg = ' . var_export($cfg, true) . ';
+putenv("MAIL_DRIVER=log");
 $subDb = new PDO(
     "mysql:host={$cfg[\'host\']};port={$cfg[\'port\']};dbname={$cfg[\'db\']};charset=utf8mb4",
     $cfg["user"],
@@ -525,6 +526,25 @@ try {
         $saFbDel
     );
 
+    $saIntDetail = apiReq('GET', "/api/interviews/$intHrAdminA", $superAdmin['token']);
+    $saIntListRow = null;
+    foreach (($saList['body']['data'] ?? []) as $ir) {
+        if ((int)($ir['id'] ?? 0) === $intHrAdminA) {
+            $saIntListRow = $ir;
+            break;
+        }
+    }
+    assertTrue(
+        $saIntDetail['status'] === 200
+        && !empty($saIntListRow['candidate']['full_name'])
+        && !empty($saIntListRow['candidate']['candidate_code'])
+        && !empty($saIntListRow['candidate']['email'])
+        && ($saIntDetail['body']['data']['candidate']['full_name'] ?? '') === ($saIntListRow['candidate']['full_name'] ?? '')
+        && ($saIntDetail['body']['data']['candidate']['candidate_code'] ?? '') === ($saIntListRow['candidate']['candidate_code'] ?? '')
+        && ($saIntDetail['body']['data']['candidate']['email'] ?? '') === ($saIntListRow['candidate']['email'] ?? ''),
+        '18b. GET /api/interviews and GET /api/interviews/{id} return candidate full_name, candidate_code, and email'
+    );
+
     // ---------------------------------------------------------
     // 19-21: HR Executive Interview & Feedback Hierarchy Isolation
     // ---------------------------------------------------------
@@ -740,6 +760,226 @@ try {
         && $hreCompBlocked['status'] === 403 && $hraCompOk['status'] === 200 && $cancelCompleted['status'] === 400,
         '28. Onboarding enforces Accepted offer, prerequisites before complete, no duplicate employee, HRE complete=403',
         $hraCompOk
+    );
+
+    // ---------------------------------------------------------
+    // 30: Onboarding Not Started -> In Progress Transition Lifecycle
+    // ---------------------------------------------------------
+    $mkAcceptedOnb = function (string $tag) use ($db, $jobId, $hrAdmin, $hrExec, &$createdCandidates, &$createdOffers, &$createdOnboardings): array {
+        $sfx = (string)time();
+        $db->prepare("INSERT INTO candidates (candidate_code, first_name, last_name, email, phone, source, job_opening_id, status, created_by, created_at, updated_at) VALUES (?, 'Onb', ?, ?, '9444444441', 'LinkedIn', ?, 'Hired', ?, NOW(), NOW())")
+            ->execute(["OBC-$tag-$sfx", $tag, strtolower("obc_{$tag}_{$sfx}") . '@pearlotest.local', $jobId, $hrAdmin['user_id']]);
+        $cid = (int)$db->lastInsertId();
+        $createdCandidates[] = $cid;
+
+        $db->prepare("INSERT INTO offer_letters (offer_code, candidate_id, job_opening_id, designation, offer_date, joining_date, salary_amount, salary_currency, salary_frequency, offer_status, created_by, created_at, updated_at) VALUES (?, ?, ?, 'Engineer', '2026-12-28', '2027-01-20', 80000, 'INR', 'Monthly', 'Accepted', ?, NOW(), NOW())")
+            ->execute(["OBO-$tag-$sfx", $cid, $jobId, $hrAdmin['user_id']]);
+        $oid = (int)$db->lastInsertId();
+        $createdOffers[] = $oid;
+
+        $startRes = apiReq('POST', '/api/onboarding', $hrExec['token'], ['offer_letter_id' => $oid]);
+        $onbNewId = (int)($startRes['body']['id'] ?? 0);
+        if ($onbNewId > 0) $createdOnboardings[] = $onbNewId;
+        $firstItemId = (int)$db->query("SELECT id FROM onboarding_checklist_items WHERE onboarding_id = $onbNewId ORDER BY id ASC LIMIT 1")->fetchColumn();
+        return ['onb_id' => $onbNewId, 'item_id' => $firstItemId, 'start_status' => $startRes['status']];
+    };
+
+    $getOnbState = static function (PDO $db, int $oid): array {
+        $s = $db->prepare("SELECT status, started_at FROM onboardings WHERE id = ?");
+        $s->execute([$oid]);
+        return $s->fetch(PDO::FETCH_ASSOC) ?: [];
+    };
+
+    // 30a: Start -> Not Started (started_at NULL), GET keeps Not Started, failed upload keeps Not Started, first submit -> In Progress, subsequent activity preserves started_at
+    $ob1 = $mkAcceptedOnb('SUB');
+    $st1Init = $getOnbState($db, $ob1['onb_id']);
+    apiReq('GET', "/api/onboarding/{$ob1['onb_id']}", $hrExec['token']);
+    $st1AfterGet = $getOnbState($db, $ob1['onb_id']);
+    $failUpload = apiUpload("/api/onboarding/{$ob1['onb_id']}/checklist/{$ob1['item_id']}/submit", $hrExec['token'], 'document', 'bad.php', 'application/x-php', "<?php echo 1; ?>");
+    $st1AfterFail = $getOnbState($db, $ob1['onb_id']);
+    $okUpload = apiUpload("/api/onboarding/{$ob1['onb_id']}/checklist/{$ob1['item_id']}/submit", $hrExec['token'], 'document', 'ok.pdf', 'application/pdf', $validPdf);
+    $st1AfterSub = $getOnbState($db, $ob1['onb_id']);
+    $startedAt1 = $st1AfterSub['started_at'] ?? null;
+    sleep(1);
+    apiReq('PUT', "/api/onboarding/{$ob1['onb_id']}/it-account", $hrExec['token'], ['status' => 'Completed']);
+    $st1AfterSecond = $getOnbState($db, $ob1['onb_id']);
+    assertTrue(
+        $ob1['start_status'] === 200
+        && ($st1Init['status'] ?? '') === 'Not Started' && $st1Init['started_at'] === null
+        && ($st1AfterGet['status'] ?? '') === 'Not Started' && $st1AfterGet['started_at'] === null
+        && $failUpload['status'] !== 200 && ($st1AfterFail['status'] ?? '') === 'Not Started' && $st1AfterFail['started_at'] === null
+        && $okUpload['status'] === 200 && ($st1AfterSub['status'] ?? '') === 'In Progress' && !empty($startedAt1)
+        && ($st1AfterSecond['status'] ?? '') === 'In Progress' && ($st1AfterSecond['started_at'] ?? null) === $startedAt1,
+        '30a. Onboarding starts Not Started, ignores GET/failed upload, transitions to In Progress on first submit, and preserves started_at'
+    );
+
+    // 30b: Verify & Reject as first transition -> In Progress
+    $obVer = $mkAcceptedOnb('VER');
+    $db->prepare("UPDATE onboarding_checklist_items SET status = 'Submitted' WHERE id = ?")->execute([$obVer['item_id']]);
+    $verRes = apiReq('PUT', "/api/onboarding/{$obVer['onb_id']}/checklist/{$obVer['item_id']}/verify", $hrExec['token']);
+    $stVer = $getOnbState($db, $obVer['onb_id']);
+
+    $obRej = $mkAcceptedOnb('REJ');
+    $db->prepare("UPDATE onboarding_checklist_items SET status = 'Submitted' WHERE id = ?")->execute([$obRej['item_id']]);
+    $rejRes = apiReq('PUT', "/api/onboarding/{$obRej['onb_id']}/checklist/{$obRej['item_id']}/reject", $hrExec['token'], ['remarks' => 'Blurry scan']);
+    $stRej = $getOnbState($db, $obRej['onb_id']);
+    assertTrue(
+        $verRes['status'] === 200 && ($stVer['status'] ?? '') === 'In Progress' && !empty($stVer['started_at'])
+        && $rejRes['status'] === 200 && ($stRej['status'] ?? '') === 'In Progress' && !empty($stRej['started_at']),
+        '30b. Checklist verify and reject transition Not Started -> In Progress with started_at'
+    );
+
+    // 30c: IT account & Laptop allocation as first transition -> In Progress
+    $obIt = $mkAcceptedOnb('ITA');
+    $itRes = apiReq('PUT', "/api/onboarding/{$obIt['onb_id']}/it-account", $hrExec['token'], ['status' => 'Completed']);
+    $stIt = $getOnbState($db, $obIt['onb_id']);
+
+    $obLap = $mkAcceptedOnb('LAP');
+    $lapRes = apiReq('PUT', "/api/onboarding/{$obLap['onb_id']}/laptop-allocation", $hrExec['token'], ['status' => 'Completed']);
+    $stLap = $getOnbState($db, $obLap['onb_id']);
+    assertTrue(
+        $itRes['status'] === 200 && ($stIt['status'] ?? '') === 'In Progress' && !empty($stIt['started_at'])
+        && $lapRes['status'] === 200 && ($stLap['status'] ?? '') === 'In Progress' && !empty($stLap['started_at']),
+        '30c. IT account and laptop allocation updates transition Not Started -> In Progress with started_at'
+    );
+
+    // 30d: Employee creation as first transition -> In Progress
+    $obEmp = $mkAcceptedOnb('EMP');
+    $empRes = apiReq('POST', "/api/onboarding/{$obEmp['onb_id']}/create-employee", $hrExec['token']);
+    $obEmpNewId = (int)($empRes['body']['employee_id'] ?? 0);
+    if ($obEmpNewId > 0) $createdEmps[] = $obEmpNewId;
+    $stEmp = $getOnbState($db, $obEmp['onb_id']);
+    assertTrue(
+        $empRes['status'] === 200 && $obEmpNewId > 0 && ($stEmp['status'] ?? '') === 'In Progress' && !empty($stEmp['started_at']),
+        '30d. Create Employee transitions Not Started -> In Progress with started_at'
+    );
+
+    // 30e: Terminal Completed and Cancelled states cannot transition to In Progress
+    $obCan = $mkAcceptedOnb('CAN');
+    $canRes = apiReq('PUT', "/api/onboarding/{$obCan['onb_id']}/cancel", $hrAdmin['token']);
+    $canItTry = apiReq('PUT', "/api/onboarding/{$obCan['onb_id']}/it-account", $hrAdmin['token'], ['status' => 'Completed']);
+    $stCan = $getOnbState($db, $obCan['onb_id']);
+    $compItTry = apiReq('PUT', "/api/onboarding/$onbId/it-account", $hrAdmin['token'], ['status' => 'Completed']);
+    $stComp = $getOnbState($db, $onbId);
+    assertTrue(
+        $canRes['status'] === 200 && $canItTry['status'] === 400 && ($stCan['status'] ?? '') === 'Cancelled'
+        && $compItTry['status'] === 400 && ($stComp['status'] ?? '') === 'Completed',
+        '30e. Terminal Cancelled and Completed onboardings remain unchanged on subsequent activity attempts'
+    );
+
+    // ---------------------------------------------------------
+    // 31: Onboarding Joining Date Propagation & Validation
+    // ---------------------------------------------------------
+    $futureJoinDate = '2027-03-15';
+    $sfxJoin = (string)time();
+
+    // 31a: Accepted offer with future joining_date -> onboardings.joining_date & list/detail APIs & new employee date_of_joining
+    $db->prepare("INSERT INTO candidates (candidate_code, first_name, last_name, email, phone, source, job_opening_id, status, created_by, created_at, updated_at) VALUES (?, 'Future', 'Joiner', ?, '9444444442', 'LinkedIn', ?, 'Hired', ?, NOW(), NOW())")
+        ->execute(["JDC-NEW-$sfxJoin", strtolower("jdc_new_{$sfxJoin}") . '@pearlotest.local', $jobId, $hrAdmin['user_id']]);
+    $jdCandId = (int)$db->lastInsertId();
+    $createdCandidates[] = $jdCandId;
+
+    $db->prepare("INSERT INTO offer_letters (offer_code, candidate_id, job_opening_id, designation, offer_date, joining_date, salary_amount, salary_currency, salary_frequency, offer_status, created_by, created_at, updated_at) VALUES (?, ?, ?, 'Engineer', '2026-12-28', ?, 90000, 'INR', 'Monthly', 'Accepted', ?, NOW(), NOW())")
+        ->execute(["JDO-NEW-$sfxJoin", $jdCandId, $jobId, $futureJoinDate, $hrAdmin['user_id']]);
+    $jdOfferId = (int)$db->lastInsertId();
+    $createdOffers[] = $jdOfferId;
+
+    $jdStartRes = apiReq('POST', '/api/onboarding', $hrExec['token'], ['offer_letter_id' => $jdOfferId]);
+    $jdOnbId = (int)($jdStartRes['body']['id'] ?? 0);
+    if ($jdOnbId > 0) $createdOnboardings[] = $jdOnbId;
+    $jdOnbRow = $jdOnbId > 0 ? ($db->query("SELECT joining_date, status, started_at FROM onboardings WHERE id = $jdOnbId")->fetch(PDO::FETCH_ASSOC) ?: []) : [];
+
+    $jdListRes = apiReq('GET', '/api/onboarding?per_page=50', $hrExec['token']);
+    $jdListRow = null;
+    foreach (($jdListRes['body']['data'] ?? []) as $row) {
+        if ((int)($row['id'] ?? 0) === $jdOnbId) {
+            $jdListRow = $row;
+            break;
+        }
+    }
+    $jdDetailRes = apiReq('GET', "/api/onboarding/$jdOnbId", $hrExec['token']);
+
+    $jdEmpRes = apiReq('POST', "/api/onboarding/$jdOnbId/create-employee", $hrExec['token']);
+    $jdEmpId = (int)($jdEmpRes['body']['employee_id'] ?? 0);
+    if ($jdEmpId > 0) $createdEmps[] = $jdEmpId;
+    $jdEmpDoj = $jdEmpId > 0 ? (string)$db->query("SELECT date_of_joining FROM employees WHERE id = $jdEmpId")->fetchColumn() : '';
+    $jdOnbAfterEmp = $jdOnbId > 0 ? ($db->query("SELECT status, started_at FROM onboardings WHERE id = $jdOnbId")->fetch(PDO::FETCH_ASSOC) ?: []) : [];
+
+    assertTrue(
+        $jdStartRes['status'] === 200
+        && ($jdOnbRow['joining_date'] ?? '') === $futureJoinDate
+        && ($jdOnbRow['status'] ?? '') === 'Not Started'
+        && $jdOnbRow['started_at'] === null
+        && $jdListRes['status'] === 200 && ($jdListRow['joining_date'] ?? '') === $futureJoinDate
+        && ($jdListRow['candidate_code'] ?? '') === "JDC-NEW-$sfxJoin"
+        && ($jdListRow['candidate']['candidate_code'] ?? '') === "JDC-NEW-$sfxJoin"
+        && $jdDetailRes['status'] === 200 && ($jdDetailRes['body']['data']['joining_date'] ?? '') === $futureJoinDate
+        && ($jdDetailRes['body']['data']['candidate']['candidate_code'] ?? '') === "JDC-NEW-$sfxJoin"
+        && $jdEmpRes['status'] === 200 && $jdEmpDoj === $futureJoinDate
+        && ($jdOnbAfterEmp['status'] ?? '') === 'In Progress' && !empty($jdOnbAfterEmp['started_at']),
+        '31a. Offer future joining_date and candidate_code propagate to onboarding list/detail APIs and new employee date_of_joining while preserving status transition'
+    );
+
+    // 31b: Existing employee linking preserves existing employees.date_of_joining
+    $existingDoj = '2025-06-01';
+    $existingEmail = strtolower("jdc_existing_{$sfxJoin}") . '@pearlotest.local';
+    $db->prepare("INSERT INTO employees (employee_code, first_name, last_name, email, department_id, designation_id, employment_status, date_of_joining, created_at, updated_at) VALUES (?, 'Existing', 'Joiner', ?, ?, ?, 'Active', ?, NOW(), NOW())")
+        ->execute(["EMP-EX-$sfxJoin", $existingEmail, $baseDeptId, $baseDesigId, $existingDoj]);
+    $existingEmpId = (int)$db->lastInsertId();
+    $createdEmps[] = $existingEmpId;
+
+    $db->prepare("INSERT INTO candidates (candidate_code, first_name, last_name, email, phone, source, job_opening_id, status, created_by, created_at, updated_at) VALUES (?, 'Existing', 'Joiner', ?, '9444444443', 'LinkedIn', ?, 'Hired', ?, NOW(), NOW())")
+        ->execute(["JDC-EX-$sfxJoin", $existingEmail, $jobId, $hrAdmin['user_id']]);
+    $exCandId = (int)$db->lastInsertId();
+    $createdCandidates[] = $exCandId;
+
+    $db->prepare("INSERT INTO offer_letters (offer_code, candidate_id, job_opening_id, designation, offer_date, joining_date, salary_amount, salary_currency, salary_frequency, offer_status, created_by, created_at, updated_at) VALUES (?, ?, ?, 'Engineer', '2026-12-28', '2027-04-20', 95000, 'INR', 'Monthly', 'Accepted', ?, NOW(), NOW())")
+        ->execute(["JDO-EX-$sfxJoin", $exCandId, $jobId, $hrAdmin['user_id']]);
+    $exOfferId = (int)$db->lastInsertId();
+    $createdOffers[] = $exOfferId;
+
+    $exStartRes = apiReq('POST', '/api/onboarding', $hrExec['token'], ['offer_letter_id' => $exOfferId]);
+    $exOnbId = (int)($exStartRes['body']['id'] ?? 0);
+    if ($exOnbId > 0) $createdOnboardings[] = $exOnbId;
+    $exLinkRes = apiReq('POST', "/api/onboarding/$exOnbId/create-employee", $hrExec['token']);
+    $linkedEmpId = (int)($exLinkRes['body']['employee_id'] ?? 0);
+    $existingDojAfter = (string)$db->query("SELECT date_of_joining FROM employees WHERE id = $existingEmpId")->fetchColumn();
+
+    assertTrue(
+        $exStartRes['status'] === 200
+        && $exLinkRes['status'] === 200
+        && $linkedEmpId === $existingEmpId
+        && $existingDojAfter === $existingDoj,
+        '31b. Linking an existing employee via create-employee preserves existing date_of_joining'
+    );
+
+    // 31c: Missing (0000-00-00) and invalid calendar (2027-02-30) offer joining_date return HTTP 400 and create no onboarding
+    $origSqlMode = (string)$db->query("SELECT @@SESSION.sql_mode")->fetchColumn();
+    $db->exec("SET SESSION sql_mode = 'ALLOW_INVALID_DATES'");
+    $badDates = ['ZERO' => '0000-00-00', 'INVAL' => '2027-02-30'];
+    $badDateAllOk = true;
+    foreach ($badDates as $bTag => $bDate) {
+        $db->prepare("INSERT INTO candidates (candidate_code, first_name, last_name, email, phone, source, job_opening_id, status, created_by, created_at, updated_at) VALUES (?, 'BadDate', ?, ?, '9444444444', 'LinkedIn', ?, 'Hired', ?, NOW(), NOW())")
+            ->execute(["JDC-$bTag-$sfxJoin", $bTag, strtolower("jdc_{$bTag}_{$sfxJoin}") . '@pearlotest.local', $jobId, $hrAdmin['user_id']]);
+        $bCandId = (int)$db->lastInsertId();
+        $createdCandidates[] = $bCandId;
+
+        $db->prepare("INSERT INTO offer_letters (offer_code, candidate_id, job_opening_id, designation, offer_date, joining_date, salary_amount, salary_currency, salary_frequency, offer_status, created_by, created_at, updated_at) VALUES (?, ?, ?, 'Engineer', '2026-12-28', ?, 80000, 'INR', 'Monthly', 'Accepted', ?, NOW(), NOW())")
+            ->execute(["JDO-$bTag-$sfxJoin", $bCandId, $jobId, $bDate, $hrAdmin['user_id']]);
+        $bOfferId = (int)$db->lastInsertId();
+        $createdOffers[] = $bOfferId;
+
+        $bStartRes = apiReq('POST', '/api/onboarding', $hrExec['token'], ['offer_letter_id' => $bOfferId]);
+        $bOnbCount = (int)$db->query("SELECT COUNT(*) FROM onboardings WHERE offer_letter_id = $bOfferId")->fetchColumn();
+        if ($bStartRes['status'] !== 400 || $bOnbCount !== 0) {
+            $badDateAllOk = false;
+        }
+    }
+    $db->exec("SET SESSION sql_mode = " . $db->quote($origSqlMode));
+
+    assertTrue(
+        $badDateAllOk,
+        '31c. Missing (0000-00-00) and invalid calendar (2027-02-30) offer joining_date return HTTP 400 and create no onboarding record'
     );
 
     // ---------------------------------------------------------

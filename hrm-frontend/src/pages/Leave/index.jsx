@@ -62,6 +62,8 @@ const Leave = () => {
     leave_type_id: '',
     from_date: '',
     to_date: '',
+    is_half_day: false,
+    half_day_session: 'First Half',
     reason: '',
   });
 
@@ -151,6 +153,9 @@ const Leave = () => {
     const from = new Date(applyFormData.from_date);
     const to = new Date(applyFormData.to_date);
     if (to < from) return 0;
+    if (applyFormData.is_half_day && applyFormData.from_date === applyFormData.to_date) {
+      return 0.5;
+    }
     const diffTime = Math.abs(to - from);
     return Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
   };
@@ -913,7 +918,12 @@ const Leave = () => {
                       required
                       value={applyFormData.from_date}
                       onChange={(e) => {
-                        setApplyFormData({ ...applyFormData, from_date: e.target.value });
+                        const nextFrom = e.target.value;
+                        setApplyFormData((prev) => ({
+                          ...prev,
+                          from_date: nextFrom,
+                          is_half_day: nextFrom === prev.to_date ? prev.is_half_day : false,
+                        }));
                         setHasInteractedWithApplyForm(true);
                       }}
                       className="form-control"
@@ -929,13 +939,42 @@ const Leave = () => {
                       min={applyFormData.from_date || undefined}
                       value={applyFormData.to_date}
                       onChange={(e) => {
-                        setApplyFormData({ ...applyFormData, to_date: e.target.value });
+                        const nextTo = e.target.value;
+                        setApplyFormData((prev) => ({
+                          ...prev,
+                          to_date: nextTo,
+                          is_half_day: prev.from_date === nextTo ? prev.is_half_day : false,
+                        }));
                         setHasInteractedWithApplyForm(true);
                       }}
                       className="form-control"
                     />
                   </div>
                 </div>
+
+                {applyFormData.from_date && applyFormData.from_date === applyFormData.to_date && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.75rem' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.875rem', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(applyFormData.is_half_day)}
+                        onChange={(e) => setApplyFormData((prev) => ({ ...prev, is_half_day: e.target.checked }))}
+                      />
+                      Half Day Leave (0.5 day)
+                    </label>
+                    {applyFormData.is_half_day && (
+                      <select
+                        className="form-control"
+                        style={{ width: 'auto' }}
+                        value={applyFormData.half_day_session}
+                        onChange={(e) => setApplyFormData((prev) => ({ ...prev, half_day_session: e.target.value }))}
+                      >
+                        <option value="First Half">First Half</option>
+                        <option value="Second Half">Second Half</option>
+                      </select>
+                    )}
+                  </div>
+                )}
 
                 <div style={{ backgroundColor: 'var(--bg-surface-hover)', padding: '0.75rem', borderRadius: 'var(--radius-md)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontSize: '0.85rem', fontWeight: 500 }}>Duration:</span>

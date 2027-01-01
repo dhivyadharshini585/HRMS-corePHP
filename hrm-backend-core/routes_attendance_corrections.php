@@ -1251,6 +1251,42 @@ Router::put('/api/attendance/corrections/{id}/approve', function($id) {
             'att_id'   => (int)$correction['attendance_id']
         ]);
 
+        // Phase C: Recalculate overtime_minutes on attendance & Pending overtime_requests (never overwrite Approved/Paid)
+        if ($recalculatedMinutes !== null && function_exists('calculateEligibleOvertimeMinutes')) {
+            $attDateStmt = $db->prepare("SELECT attendance_date FROM attendances WHERE id = ? LIMIT 1");
+            $attDateStmt->execute([(int)$correction['attendance_id']]);
+            $attDateStr = (string)($attDateStmt->fetchColumn() ?: ($correction['attendance_date'] ?? ''));
+            $otSettings = function_exists('getCompanyPayrollSettings') ? getCompanyPayrollSettings($db) : null;
+            $otCalc = $attDateStr !== '' ? calculateEligibleOvertimeMinutes($db, (int)$correction['employee_id'], $attDateStr, (int)$recalculatedMinutes, $otSettings) : ['minutes' => 0, 'day_type' => 'Normal'];
+            $db->prepare("UPDATE attendances SET overtime_minutes = ? WHERE id = ?")
+                ->execute([(int)$otCalc['minutes'], (int)$correction['attendance_id']]);
+
+            $otReqStmt = $db->prepare("SELECT id, calculated_minutes, status, current_approver_id, payroll_id FROM overtime_requests WHERE employee_id = ? AND overtime_date = ? LIMIT 1");
+            $otReqStmt->execute([(int)$correction['employee_id'], $attDateStr]);
+            $otReq = $otReqStmt->fetch(PDO::FETCH_ASSOC);
+            if ($otReq && in_array($otReq['status'], ['Pending', 'Manager Approved'], true) && empty($otReq['payroll_id'])) {
+                $oldOtMins = (int)$otReq['calculated_minutes'];
+                $newOtMins = (int)$otCalc['minutes'];
+                $db->prepare("UPDATE overtime_requests SET calculated_minutes = ?, day_type = ?, updated_at = NOW() WHERE id = ?")
+                    ->execute([$newOtMins, $otCalc['day_type'], (int)$otReq['id']]);
+                if (function_exists('logAudit')) {
+                    logAudit($db, (int)$user['user_id'], 'overtime_recalculated_on_attendance_correction', 'overtime_request', (int)$otReq['id'], ['old_minutes' => $oldOtMins, 'new_minutes' => $newOtMins]);
+                }
+                if (function_exists('createUserNotification')) {
+                    $empUid = (int)$db->query("SELECT user_id FROM employees WHERE id = " . (int)$correction['employee_id'])->fetchColumn();
+                    if ($empUid > 0) {
+                        createUserNotification($db, $empUid, 'overtime_recalculated', 'Overtime Recalculated', "Your pending overtime for {$attDateStr} was recalculated from {$oldOtMins} to {$newOtMins} mins after attendance correction.", '/overtime', ['overtime_request_id' => (int)$otReq['id']]);
+                    }
+                    if (!empty($otReq['current_approver_id'])) {
+                        $appUid = (int)$db->query("SELECT user_id FROM employees WHERE id = " . (int)$otReq['current_approver_id'])->fetchColumn();
+                        if ($appUid > 0) {
+                            createUserNotification($db, $appUid, 'overtime_recalculated', 'Overtime Recalculated', "Pending overtime for {$attDateStr} was recalculated from {$oldOtMins} to {$newOtMins} mins.", '/overtime', ['overtime_request_id' => (int)$otReq['id']]);
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Update attendance_corrections table
         $mgrRemarks = ($actorType === 'manager') ? $remarks : $correction['manager_remarks'];
         $hrRemarks = ($actorType === 'hr') ? $remarks : $correction['hr_remarks'];

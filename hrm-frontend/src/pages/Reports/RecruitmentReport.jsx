@@ -268,11 +268,11 @@ export default function RecruitmentReport() {
                 ? <tr><td colSpan={6} style={{ textAlign: 'center', padding: '24px', color: '#6b7280' }}>No hired candidates found.</td></tr>
                 : (data?.data || []).map(item => (
                   <tr key={item.id}>
-                    <td className="font-medium">{item.first_name} {item.last_name}</td>
-                    <td className="text-sm">{item.candidate_code}</td>
-                    <td className="text-sm">{item.job_opening?.title}</td>
-                    <td className="text-sm">{new Date(item.created_at).toLocaleDateString()}</td>
-                    <td className="text-sm">{item.hired_at ? new Date(item.hired_at).toLocaleDateString() : '—'}</td>
+                    <td className="font-medium">{[item.first_name, item.last_name].filter(Boolean).join(' ') || '—'}</td>
+                    <td className="text-sm">{item.candidate_code || '—'}</td>
+                    <td className="text-sm">{item.job_opening?.title || '—'}</td>
+                    <td className="text-sm">{item.created_at && !Number.isNaN(new Date(item.created_at).getTime()) ? new Date(item.created_at).toLocaleDateString() : '—'}</td>
+                    <td className="text-sm">{item.hired_at && !Number.isNaN(new Date(item.hired_at).getTime()) ? new Date(item.hired_at).toLocaleDateString() : '—'}</td>
                     <td>
                       {item.days_to_hire != null
                         ? <span style={{ fontWeight: 700, color: item.days_to_hire <= 14 ? '#10b981' : item.days_to_hire <= 30 ? '#f59e0b' : '#ef4444' }}>{item.days_to_hire} days</span>
@@ -311,12 +311,12 @@ export default function RecruitmentReport() {
                 ? <tr><td colSpan={6} style={{ textAlign: 'center', padding: '24px', color: '#6b7280' }}>No accepted offers found.</td></tr>
                 : (data?.data || []).map(item => (
                   <tr key={item.id}>
-                    <td className="font-medium">{item.candidate?.first_name} {item.candidate?.last_name}</td>
-                    <td className="text-sm">{item.job_opening?.title}</td>
-                    <td className="text-sm">{item.offer_code}</td>
-                    <td className="text-sm">{item.offer_date ? new Date(item.offer_date).toLocaleDateString() : '—'}</td>
-                    <td><strong>{item.salary_currency} {Number(item.salary_amount).toLocaleString()}</strong></td>
-                    <td className="text-sm">{item.salary_frequency}</td>
+                    <td className="font-medium">{[item.candidate?.first_name, item.candidate?.last_name].filter(Boolean).join(' ') || '—'}</td>
+                    <td className="text-sm">{item.job_opening?.title || '—'}</td>
+                    <td className="text-sm">{item.offer_code || '—'}</td>
+                    <td className="text-sm">{item.offer_date && !Number.isNaN(new Date(item.offer_date).getTime()) ? new Date(item.offer_date).toLocaleDateString() : '—'}</td>
+                    <td><strong>{item.salary_amount != null && !Number.isNaN(Number(item.salary_amount)) ? `${item.salary_currency || ''} ${Number(item.salary_amount).toLocaleString()}`.trim() : '—'}</strong></td>
+                    <td className="text-sm">{item.salary_frequency || '—'}</td>
                   </tr>
                 ))
               }
@@ -343,13 +343,13 @@ export default function RecruitmentReport() {
               ? <tr><td colSpan={cols.length} style={{ textAlign: 'center', padding: '24px', color: '#6b7280' }}>No records found.</td></tr>
               : items.map(item => (
                 <tr key={item.id}>
-                  <td className="font-medium">{item.first_name} {item.last_name}</td>
-                  {cols.includes('Code') && <td className="text-sm">{item.candidate_code}</td>}
+                  <td className="font-medium">{[item.first_name, item.last_name].filter(Boolean).join(' ') || '—'}</td>
+                  {cols.includes('Code') && <td className="text-sm">{item.candidate_code || '—'}</td>}
                   {cols.includes('Job') && <td className="text-sm">{item.job_opening?.title || '—'}</td>}
-                  {cols.includes('Status') && <td><StatusBadge status={item.status} /></td>}
-                  {cols.includes('Applied') && <td className="text-sm">{new Date(item.created_at).toLocaleDateString()}</td>}
-                  {cols.includes('Shortlisted At') && <td className="text-sm">{item.shortlisted_at ? new Date(item.shortlisted_at).toLocaleDateString() : '—'}</td>}
-                  {cols.includes('Hired At') && <td className="text-sm">{item.hired_at ? new Date(item.hired_at).toLocaleDateString() : '—'}</td>}
+                  {cols.includes('Status') && <td>{item.status ? <StatusBadge status={item.status} /> : '—'}</td>}
+                  {cols.includes('Applied') && <td className="text-sm">{item.created_at && !Number.isNaN(new Date(item.created_at).getTime()) ? new Date(item.created_at).toLocaleDateString() : '—'}</td>}
+                  {cols.includes('Shortlisted At') && <td className="text-sm">{item.shortlisted_at && !Number.isNaN(new Date(item.shortlisted_at).getTime()) ? new Date(item.shortlisted_at).toLocaleDateString() : '—'}</td>}
+                  {cols.includes('Hired At') && <td className="text-sm">{item.hired_at && !Number.isNaN(new Date(item.hired_at).getTime()) ? new Date(item.hired_at).toLocaleDateString() : '—'}</td>}
                 </tr>
               ))
             }

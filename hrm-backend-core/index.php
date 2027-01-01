@@ -573,6 +573,64 @@ if (!function_exists('authorizeHrAdminTargetEmployee')) {
     }
 }
 
+if (!function_exists('resolveEffectiveWeeklyOff')) {
+    /**
+     * Resolves effective weekly-off days:
+     * Priority 1: Employee weekly-off exception
+     * Priority 2: Effective shift (active rotation or assigned shift)
+     * Priority 3: Company default weekly-off days
+     *
+     * @return array{days:?array, source:string}
+     */
+    function resolveEffectiveWeeklyOff(
+        int $employeeId,
+        ?int $effectiveShiftId,
+        array $exceptionsMap,
+        array $shiftsMap,
+        ?array $companyWeeklyOffs
+    ): array {
+        if (array_key_exists($employeeId, $exceptionsMap)) {
+            return ['days' => $exceptionsMap[$employeeId], 'source' => 'employee_exception'];
+        }
+        $effectiveShift = ($effectiveShiftId !== null && isset($shiftsMap[$effectiveShiftId]))
+            ? $shiftsMap[$effectiveShiftId]
+            : null;
+        if ($effectiveShift !== null && $effectiveShift['weekly_off_days'] !== null) {
+            return ['days' => $effectiveShift['weekly_off_days'], 'source' => 'shift'];
+        }
+        if ($companyWeeklyOffs !== null) {
+            return ['days' => $companyWeeklyOffs, 'source' => 'company_default'];
+        }
+        return ['days' => null, 'source' => 'unconfigured'];
+    }
+}
+
+if (!function_exists('resolveEffectiveCutoffTime')) {
+    /**
+     * Resolves effective absent cutoff time:
+     * Priority 1: Effective shift's absent_cutoff_time
+     * Priority 2: Company default absent_cutoff_time
+     *
+     * @return array{time:?string, source:string}
+     */
+    function resolveEffectiveCutoffTime(
+        ?int $effectiveShiftId,
+        array $shiftsMap,
+        ?string $companyCutoffTime
+    ): array {
+        $effectiveShift = ($effectiveShiftId !== null && isset($shiftsMap[$effectiveShiftId]))
+            ? $shiftsMap[$effectiveShiftId]
+            : null;
+        if ($effectiveShift !== null && $effectiveShift['absent_cutoff_time'] !== null) {
+            return ['time' => $effectiveShift['absent_cutoff_time'], 'source' => 'shift'];
+        }
+        if ($companyCutoffTime !== null) {
+            return ['time' => $companyCutoffTime, 'source' => 'company_default'];
+        }
+        return ['time' => null, 'source' => 'unconfigured'];
+    }
+}
+
 if (!function_exists('calculateScopedAttendanceSummary')) {
     /**
      * Computes today's schedule-aware attendance stats restricted to $scopedEmployeeIds.
@@ -812,14 +870,25 @@ Router::get('/api/employees', function() {
     ]));
     $isHierarchyScoped = !$hasFullDirectoryRole && (!empty(array_intersect($roles, ['HR Admin', 'HR Executive', 'Manager'])));
 
+    $hasExitDateCol = false;
+    try {
+        $hasExitDateCol = (bool)$db->query("SHOW COLUMNS FROM employees LIKE 'exit_date'")->fetchColumn();
+    } catch (\Throwable $e) {}
+    $exitDateSelect = $hasExitDateCol ? 'e.exit_date' : 'NULL AS exit_date';
+
     $query = "
         SELECT
-            e.id, e.employee_code, e.first_name, e.last_name, e.email, e.employment_status,
+            e.id, e.user_id, e.employee_code, e.first_name, e.last_name, e.email, e.employment_status,
+            e.date_of_joining, {$exitDateSelect}, e.manager_id, e.shift_id,
             d.id as dept_id, d.name as dept_name,
-            des.id as desig_id, des.title as desig_title
+            des.id as desig_id, des.title as desig_title,
+            s.name as shift_name, s.start_time as shift_start_time, s.end_time as shift_end_time,
+            m.employee_code as manager_employee_code, m.first_name as manager_first_name, m.last_name as manager_last_name
         FROM employees e
         LEFT JOIN departments d ON e.department_id = d.id
         LEFT JOIN designations des ON e.designation_id = des.id
+        LEFT JOIN shifts s ON e.shift_id = s.id
+        LEFT JOIN employees m ON e.manager_id = m.id AND m.deleted_at IS NULL
         WHERE e.deleted_at IS NULL
     ";
 
@@ -893,11 +962,28 @@ Router::get('/api/employees', function() {
     foreach ($rows as $row) {
         $emp = [
             'id' => $row['id'],
+            'user_id' => $row['user_id'] !== null ? (int)$row['user_id'] : null,
             'employee_code' => $row['employee_code'],
             'first_name' => $row['first_name'],
             'last_name' => $row['last_name'],
             'email' => $row['email'],
-            'employment_status' => $row['employment_status']
+            'employment_status' => $row['employment_status'],
+            'date_of_joining' => $row['date_of_joining'],
+            'exit_date' => $row['exit_date'],
+            'shift_id' => $row['shift_id'] !== null ? (int)$row['shift_id'] : null,
+            'shift' => !empty($row['shift_id']) ? [
+                'id' => (int)$row['shift_id'],
+                'name' => $row['shift_name'],
+                'start_time' => $row['shift_start_time'],
+                'end_time' => $row['shift_end_time'],
+            ] : null,
+            'manager_id' => $row['manager_id'] !== null ? (int)$row['manager_id'] : null,
+            'manager' => !empty($row['manager_id']) ? [
+                'id' => (int)$row['manager_id'],
+                'employee_code' => $row['manager_employee_code'],
+                'first_name' => $row['manager_first_name'],
+                'last_name' => $row['manager_last_name'],
+            ] : null,
         ];
         if ($row['dept_id']) {
             $emp['department'] = ['id' => $row['dept_id'], 'name' => $row['dept_name']];
@@ -1147,6 +1233,22 @@ Router::post('/api/employees', function() {
         return;
     }
 
+    $doj = !empty($input['date_of_joining']) ? trim((string)$input['date_of_joining']) : date('Y-m-d');
+    $exitDate = !empty($input['exit_date']) ? trim((string)$input['exit_date']) : null;
+    if ($exitDate !== null) {
+        $dtExit = DateTimeImmutable::createFromFormat('!Y-m-d', $exitDate);
+        if (!$dtExit || $dtExit->format('Y-m-d') !== $exitDate) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Validation error: exit_date must be a valid YYYY-MM-DD date.']);
+            return;
+        }
+        if ($exitDate < $doj) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Validation error: exit_date cannot be earlier than date_of_joining.']);
+            return;
+        }
+    }
+
     try {
         $db->beginTransaction();
 
@@ -1160,7 +1262,7 @@ Router::post('/api/employees', function() {
         $stmt = $db->prepare("
             INSERT INTO employees (
                 employee_code, first_name, last_name, email, phone, mobile_test_id, gender,
-                date_of_birth, date_of_joining, department_id, designation_id,
+                date_of_birth, date_of_joining, exit_date, department_id, designation_id,
                 job_level, grade, manager_id, employment_type, employment_status,
                 work_location, business_unit, work_shift, address, city, state, country,
                 postal_code, emergency_contact_name, emergency_contact_relationship, emergency_contact_phone,
@@ -1169,7 +1271,7 @@ Router::post('/api/employees', function() {
                 created_at, updated_at
             ) VALUES (
                 :employee_code, :first_name, :last_name, :email, :phone, :mobile_test_id, :gender,
-                :date_of_birth, :date_of_joining, :department_id, :designation_id,
+                :date_of_birth, :date_of_joining, :exit_date, :department_id, :designation_id,
                 :job_level, :grade, :manager_id, :employment_type, :employment_status,
                 :work_location, :business_unit, :work_shift, :address, :city, :state, :country,
                 :postal_code, :emergency_contact_name, :emergency_contact_relationship, :emergency_contact_phone,
@@ -1188,7 +1290,8 @@ Router::post('/api/employees', function() {
             'mobile_test_id' => !empty($input['mobile_test_id']) ? $input['mobile_test_id'] : null,
             'gender' => !empty($input['gender']) ? $input['gender'] : null,
             'date_of_birth' => !empty($input['date_of_birth']) ? $input['date_of_birth'] : null,
-            'date_of_joining' => !empty($input['date_of_joining']) ? $input['date_of_joining'] : date('Y-m-d'),
+            'date_of_joining' => $doj,
+            'exit_date' => $exitDate,
             'department_id' => !empty($input['department_id']) ? $input['department_id'] : null,
             'designation_id' => !empty($input['designation_id']) ? $input['designation_id'] : null,
             'job_level' => !empty($input['job_level']) ? $input['job_level'] : 'Mid-Level',
@@ -1286,12 +1389,28 @@ Router::put('/api/employees/{id}', function($id) {
         }
     }
 
+    $doj = !empty($input['date_of_joining']) ? trim((string)$input['date_of_joining']) : date('Y-m-d');
+    $exitDate = !empty($input['exit_date']) ? trim((string)$input['exit_date']) : null;
+    if ($exitDate !== null) {
+        $dtExit = DateTimeImmutable::createFromFormat('!Y-m-d', $exitDate);
+        if (!$dtExit || $dtExit->format('Y-m-d') !== $exitDate) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Validation error: exit_date must be a valid YYYY-MM-DD date.']);
+            return;
+        }
+        if ($exitDate < $doj) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Validation error: exit_date cannot be earlier than date_of_joining.']);
+            return;
+        }
+    }
+
     try {
         $stmt = $db->prepare("
             UPDATE employees SET
                 employee_code = :employee_code, first_name = :first_name, last_name = :last_name,
                 email = :email, phone = :phone, mobile_test_id = :mobile_test_id, gender = :gender, date_of_birth = :date_of_birth,
-                date_of_joining = :date_of_joining, department_id = :department_id,
+                date_of_joining = :date_of_joining, exit_date = :exit_date, department_id = :department_id,
                 designation_id = :designation_id, job_level = :job_level, grade = :grade, manager_id = :manager_id,
                 employment_type = :employment_type, employment_status = :employment_status,
                 work_location = :work_location, business_unit = :business_unit, work_shift = :work_shift, address = :address,
@@ -1315,7 +1434,8 @@ Router::put('/api/employees/{id}', function($id) {
             'mobile_test_id' => !empty($input['mobile_test_id']) ? $input['mobile_test_id'] : null,
             'gender' => !empty($input['gender']) ? $input['gender'] : null,
             'date_of_birth' => !empty($input['date_of_birth']) ? $input['date_of_birth'] : null,
-            'date_of_joining' => !empty($input['date_of_joining']) ? $input['date_of_joining'] : date('Y-m-d'),
+            'date_of_joining' => $doj,
+            'exit_date' => $exitDate,
             'department_id' => !empty($input['department_id']) ? $input['department_id'] : null,
             'designation_id' => !empty($input['designation_id']) ? $input['designation_id'] : null,
             'job_level' => !empty($input['job_level']) ? $input['job_level'] : 'Mid-Level',
@@ -1575,17 +1695,20 @@ Router::get('/api/dashboard/summary', function() {
         $jobOpenings = $db->query("SELECT id, title, status FROM job_openings WHERE deleted_at IS NULL ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
 
         $auditLogs = [];
-        if (!empty($teamUserIds)) {
-            $uph = implode(',', array_fill(0, count($teamUserIds), '?'));
-            $auditStmt = $db->prepare("
-                SELECT id, action, entity_type AS module, created_at
-                FROM audit_logs
-                WHERE user_id IN ($uph)
-                ORDER BY id DESC
-                LIMIT 5
-            ");
-            $auditStmt->execute($teamUserIds);
-            $auditLogs = $auditStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (function_exists('resolveAuditLogAccessScope') && function_exists('buildAuditLogHrAdminWhereClause')) {
+            $auditScope = resolveAuditLogAccessScope($db, $caller);
+            if (!empty($auditScope['ok']) && !empty($auditScope['restricted']) && !empty($auditScope['allowed_emp_ids'])) {
+                [$alWhere, $alParams] = buildAuditLogHrAdminWhereClause($auditScope['allowed_emp_ids']);
+                $auditStmt = $db->prepare("
+                    SELECT a.id, a.action, a.entity_type AS module, a.created_at
+                    FROM audit_logs a
+                    WHERE $alWhere
+                    ORDER BY a.id DESC
+                    LIMIT 5
+                ");
+                $auditStmt->execute($alParams);
+                $auditLogs = $auditStmt->fetchAll(PDO::FETCH_ASSOC);
+            }
         }
 
         echo json_encode([
@@ -1657,6 +1780,7 @@ Router::get('/api/dashboard/summary', function() {
 // Include Module Routes
 require_once __DIR__ . '/routes_leave.php';
 require_once __DIR__ . '/routes_payroll.php';
+require_once __DIR__ . '/routes_overtime.php';
 require_once __DIR__ . '/routes_reports.php';
 require_once __DIR__ . '/routes_recruitment.php';
 require_once __DIR__ . '/routes_performance.php';

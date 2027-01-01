@@ -631,21 +631,132 @@ Router::get('/api/reports/leave/export', function() {
 // RECRUITMENT REPORTS
 // ==========================================
 
+if (!function_exists('parseRecruitmentReportFilters')) {
+    function parseRecruitmentReportFilters(): array {
+        $page = max(1, (int)($_GET['page'] ?? 1));
+        $perPage = min(100, max(1, (int)($_GET['per_page'] ?? ($_GET['limit'] ?? 10))));
+        $dateFrom = !empty($_GET['date_from']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$_GET['date_from']) ? (string)$_GET['date_from'] : null;
+        $dateTo = !empty($_GET['date_to']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$_GET['date_to']) ? (string)$_GET['date_to'] : null;
+        $jobOpeningId = !empty($_GET['job_opening_id']) && is_numeric($_GET['job_opening_id']) ? (int)$_GET['job_opening_id'] : null;
+        $status = !empty($_GET['status']) ? trim((string)$_GET['status']) : null;
+        $interviewerId = !empty($_GET['interviewer_employee_id']) && is_numeric($_GET['interviewer_employee_id']) ? (int)$_GET['interviewer_employee_id'] : null;
+        return compact('page', 'perPage', 'dateFrom', 'dateTo', 'jobOpeningId', 'status', 'interviewerId');
+    }
+}
+
+if (!function_exists('formatRecruitmentPaginationMeta')) {
+    function formatRecruitmentPaginationMeta(int $total, int $page, int $perPage): array {
+        $lastPage = max(1, (int)ceil($total / max(1, $perPage)));
+        return [
+            'total' => $total,
+            'current_page' => $page,
+            'last_page' => $lastPage,
+            'per_page' => $perPage,
+            'page' => $page,
+            'limit' => $perPage,
+        ];
+    }
+}
+
+if (!function_exists('fetchCandidateTransitionTimestamps')) {
+    /**
+     * Returns latest changed_at timestamp per candidate_id for a given to_status.
+     *
+     * @param int[] $candidateIds
+     * @return array<int, string>
+     */
+    function fetchCandidateTransitionTimestamps(PDO $db, array $candidateIds, string $toStatus): array {
+        $candidateIds = array_values(array_unique(array_filter(array_map('intval', $candidateIds), fn($id) => $id > 0)));
+        if (empty($candidateIds)) {
+            return [];
+        }
+        $ph = implode(',', array_fill(0, count($candidateIds), '?'));
+        $stmt = $db->prepare("
+            SELECT candidate_id, MAX(changed_at) AS transition_at
+            FROM candidate_status_histories
+            WHERE candidate_id IN ($ph) AND to_status = ?
+            GROUP BY candidate_id
+        ");
+        $stmt->execute(array_merge($candidateIds, [$toStatus]));
+        $map = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            if (!empty($row['transition_at'])) {
+                $map[(int)$row['candidate_id']] = (string)$row['transition_at'];
+            }
+        }
+        return $map;
+    }
+}
+
 Router::get('/api/reports/recruitment/applications', function() {
     $db = Database::getConnection();
     if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
         return;
     }
-    
-    // Total applicants per job
-    $stmt = $db->query("
-        SELECT j.title as label, COUNT(c.id) as value
-        FROM job_openings j
-        LEFT JOIN candidates c ON j.id = c.job_opening_id
-        WHERE j.deleted_at IS NULL
-        GROUP BY j.id
+
+    $f = parseRecruitmentReportFilters();
+    $where = ["c.deleted_at IS NULL", "j.deleted_at IS NULL"];
+    $params = [];
+
+    if ($f['dateFrom'] !== null) {
+        $where[] = "DATE(c.created_at) >= ?";
+        $params[] = $f['dateFrom'];
+    }
+    if ($f['dateTo'] !== null) {
+        $where[] = "DATE(c.created_at) <= ?";
+        $params[] = $f['dateTo'];
+    }
+    if ($f['jobOpeningId'] !== null) {
+        $where[] = "c.job_opening_id = ?";
+        $params[] = $f['jobOpeningId'];
+    }
+    if ($f['status'] !== null) {
+        $where[] = "c.status = ?";
+        $params[] = $f['status'];
+    }
+
+    $whereSql = implode(' AND ', $where);
+    $countStmt = $db->prepare("SELECT COUNT(*) FROM candidates c JOIN job_openings j ON c.job_opening_id = j.id WHERE $whereSql");
+    $countStmt->execute($params);
+    $total = (int)$countStmt->fetchColumn();
+
+    $statusStmt = $db->prepare("SELECT c.status, COUNT(*) AS cnt FROM candidates c JOIN job_openings j ON c.job_opening_id = j.id WHERE $whereSql GROUP BY c.status");
+    $statusStmt->execute($params);
+    $byStatus = [];
+    foreach ($statusStmt->fetchAll(PDO::FETCH_ASSOC) as $sr) {
+        $byStatus[$sr['status']] = (int)$sr['cnt'];
+    }
+
+    $offset = ($f['page'] - 1) * $f['perPage'];
+    $dataStmt = $db->prepare("
+        SELECT c.id, c.first_name, c.last_name, c.candidate_code, c.status, c.created_at,
+               j.id AS job_id, j.title AS job_title, j.job_code AS job_code
+        FROM candidates c
+        JOIN job_openings j ON c.job_opening_id = j.id
+        WHERE $whereSql
+        ORDER BY c.created_at DESC, c.id DESC
+        LIMIT {$f['perPage']} OFFSET {$offset}
     ");
-    echo json_encode(['data' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+    $dataStmt->execute($params);
+    $rows = array_map(fn(array $r): array => [
+        'id' => (int)$r['id'],
+        'first_name' => $r['first_name'],
+        'last_name' => $r['last_name'],
+        'candidate_code' => $r['candidate_code'],
+        'status' => $r['status'],
+        'created_at' => $r['created_at'],
+        'job_opening' => [
+            'id' => (int)$r['job_id'],
+            'title' => $r['job_title'],
+            'job_code' => $r['job_code'],
+        ],
+    ], $dataStmt->fetchAll(PDO::FETCH_ASSOC));
+
+    echo json_encode([
+        'data' => $rows,
+        'summary' => ['total' => $total, 'by_status' => $byStatus],
+        'meta' => formatRecruitmentPaginationMeta($total, $f['page'], $f['perPage']),
+    ]);
 });
 
 Router::get('/api/reports/recruitment/shortlisted', function() {
@@ -653,33 +764,164 @@ Router::get('/api/reports/recruitment/shortlisted', function() {
     if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
         return;
     }
-    
-    // Shortlisted per job
-    $stmt = $db->query("
-        SELECT j.title as label, COUNT(c.id) as value
-        FROM job_openings j
-        LEFT JOIN candidates c ON j.id = c.job_opening_id AND c.status = 'Shortlisted'
-        WHERE j.deleted_at IS NULL
-        GROUP BY j.id
+
+    $f = parseRecruitmentReportFilters();
+    $where = ["c.deleted_at IS NULL", "j.deleted_at IS NULL", "c.status = 'Shortlisted'"];
+    $params = [];
+
+    if ($f['dateFrom'] !== null) {
+        $where[] = "DATE(c.created_at) >= ?";
+        $params[] = $f['dateFrom'];
+    }
+    if ($f['dateTo'] !== null) {
+        $where[] = "DATE(c.created_at) <= ?";
+        $params[] = $f['dateTo'];
+    }
+    if ($f['jobOpeningId'] !== null) {
+        $where[] = "c.job_opening_id = ?";
+        $params[] = $f['jobOpeningId'];
+    }
+
+    $whereSql = implode(' AND ', $where);
+    $countStmt = $db->prepare("SELECT COUNT(*) FROM candidates c JOIN job_openings j ON c.job_opening_id = j.id WHERE $whereSql");
+    $countStmt->execute($params);
+    $total = (int)$countStmt->fetchColumn();
+
+    $offset = ($f['page'] - 1) * $f['perPage'];
+    $dataStmt = $db->prepare("
+        SELECT c.id, c.first_name, c.last_name, c.candidate_code, c.status, c.created_at, c.updated_at,
+               j.id AS job_id, j.title AS job_title, j.job_code AS job_code
+        FROM candidates c
+        JOIN job_openings j ON c.job_opening_id = j.id
+        WHERE $whereSql
+        ORDER BY c.updated_at DESC, c.id DESC
+        LIMIT {$f['perPage']} OFFSET {$offset}
     ");
-    echo json_encode(['data' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+    $dataStmt->execute($params);
+    $rawRows = $dataStmt->fetchAll(PDO::FETCH_ASSOC);
+    $shortlistedMap = fetchCandidateTransitionTimestamps($db, array_column($rawRows, 'id'), 'Shortlisted');
+
+    $rows = array_map(fn(array $r): array => [
+        'id' => (int)$r['id'],
+        'first_name' => $r['first_name'],
+        'last_name' => $r['last_name'],
+        'candidate_code' => $r['candidate_code'],
+        'status' => $r['status'],
+        'created_at' => $r['created_at'],
+        'shortlisted_at' => $shortlistedMap[(int)$r['id']] ?? ($r['updated_at'] ?: null),
+        'job_opening' => [
+            'id' => (int)$r['job_id'],
+            'title' => $r['job_title'],
+            'job_code' => $r['job_code'],
+        ],
+    ], $rawRows);
+
+    echo json_encode([
+        'data' => $rows,
+        'summary' => ['total' => $total],
+        'meta' => formatRecruitmentPaginationMeta($total, $f['page'], $f['perPage']),
+    ]);
 });
 
 Router::get('/api/reports/recruitment/interviews', function() {
     $db = Database::getConnection();
-    if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
+    $caller = function_exists('requireRecruitmentPermission')
+        ? requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')
+        : null;
+    if (!$caller) {
         return;
     }
-    
-    $stmt = $db->query("
-        SELECT j.title as label, COUNT(i.id) as value
-        FROM job_openings j
-        LEFT JOIN candidates c ON j.id = c.job_opening_id
-        LEFT JOIN interviews i ON c.id = i.candidate_id
-        WHERE j.deleted_at IS NULL
-        GROUP BY j.id
+
+    $f = parseRecruitmentReportFilters();
+    $scopeIds = function_exists('resolveInterviewHierarchyScope') ? resolveInterviewHierarchyScope($db, $caller) : null;
+    if ($scopeIds !== null && empty($scopeIds)) {
+        echo json_encode([
+            'data' => [],
+            'summary' => ['total' => 0, 'by_status' => []],
+            'meta' => formatRecruitmentPaginationMeta(0, $f['page'], $f['perPage']),
+        ]);
+        return;
+    }
+
+    $where = ["i.deleted_at IS NULL", "c.deleted_at IS NULL", "j.deleted_at IS NULL"];
+    $params = [];
+
+    if ($scopeIds !== null) {
+        $ph = implode(',', array_fill(0, count($scopeIds), '?'));
+        $where[] = "i.interviewer_employee_id IN ($ph)";
+        $params = array_merge($params, $scopeIds);
+    }
+    if ($f['dateFrom'] !== null) {
+        $where[] = "DATE(i.scheduled_at) >= ?";
+        $params[] = $f['dateFrom'];
+    }
+    if ($f['dateTo'] !== null) {
+        $where[] = "DATE(i.scheduled_at) <= ?";
+        $params[] = $f['dateTo'];
+    }
+    if ($f['jobOpeningId'] !== null) {
+        $where[] = "i.job_opening_id = ?";
+        $params[] = $f['jobOpeningId'];
+    }
+    if ($f['status'] !== null) {
+        $where[] = "i.status = ?";
+        $params[] = $f['status'];
+    }
+    if ($f['interviewerId'] !== null) {
+        $where[] = "i.interviewer_employee_id = ?";
+        $params[] = $f['interviewerId'];
+    }
+
+    $whereSql = implode(' AND ', $where);
+    $baseFrom = "FROM interviews i JOIN candidates c ON i.candidate_id = c.id JOIN job_openings j ON i.job_opening_id = j.id";
+
+    $countStmt = $db->prepare("SELECT COUNT(*) $baseFrom WHERE $whereSql");
+    $countStmt->execute($params);
+    $total = (int)$countStmt->fetchColumn();
+
+    $statusStmt = $db->prepare("SELECT i.status, COUNT(*) AS cnt $baseFrom WHERE $whereSql GROUP BY i.status");
+    $statusStmt->execute($params);
+    $byStatus = [];
+    foreach ($statusStmt->fetchAll(PDO::FETCH_ASSOC) as $sr) {
+        $byStatus[$sr['status']] = (int)$sr['cnt'];
+    }
+
+    $offset = ($f['page'] - 1) * $f['perPage'];
+    $dataStmt = $db->prepare("
+        SELECT i.id, i.interview_round, i.interview_type, i.mode, i.scheduled_at, i.status,
+               c.id AS cand_id, c.first_name, c.last_name, c.candidate_code,
+               j.id AS job_id, j.title AS job_title, j.job_code
+        $baseFrom
+        WHERE $whereSql
+        ORDER BY i.scheduled_at DESC, i.id DESC
+        LIMIT {$f['perPage']} OFFSET {$offset}
     ");
-    echo json_encode(['data' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+    $dataStmt->execute($params);
+    $rows = array_map(fn(array $r): array => [
+        'id' => (int)$r['id'],
+        'interview_round' => (int)$r['interview_round'],
+        'interview_type' => $r['interview_type'],
+        'mode' => $r['mode'],
+        'scheduled_at' => $r['scheduled_at'],
+        'status' => $r['status'],
+        'candidate' => [
+            'id' => (int)$r['cand_id'],
+            'first_name' => $r['first_name'],
+            'last_name' => $r['last_name'],
+            'candidate_code' => $r['candidate_code'],
+        ],
+        'job_opening' => [
+            'id' => (int)$r['job_id'],
+            'title' => $r['job_title'],
+            'job_code' => $r['job_code'],
+        ],
+    ], $dataStmt->fetchAll(PDO::FETCH_ASSOC));
+
+    echo json_encode([
+        'data' => $rows,
+        'summary' => ['total' => $total, 'by_status' => $byStatus],
+        'meta' => formatRecruitmentPaginationMeta($total, $f['page'], $f['perPage']),
+    ]);
 });
 
 Router::get('/api/reports/recruitment/selected', function() {
@@ -687,15 +929,63 @@ Router::get('/api/reports/recruitment/selected', function() {
     if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
         return;
     }
-    
-    $stmt = $db->query("
-        SELECT j.title as label, COUNT(c.id) as value
-        FROM job_openings j
-        LEFT JOIN candidates c ON j.id = c.job_opening_id AND c.status = 'Selected'
-        WHERE j.deleted_at IS NULL
-        GROUP BY j.id
+
+    $f = parseRecruitmentReportFilters();
+    $where = ["c.deleted_at IS NULL", "j.deleted_at IS NULL", "c.status = 'Hired'"];
+    $params = [];
+
+    if ($f['dateFrom'] !== null) {
+        $where[] = "DATE(c.created_at) >= ?";
+        $params[] = $f['dateFrom'];
+    }
+    if ($f['dateTo'] !== null) {
+        $where[] = "DATE(c.created_at) <= ?";
+        $params[] = $f['dateTo'];
+    }
+    if ($f['jobOpeningId'] !== null) {
+        $where[] = "c.job_opening_id = ?";
+        $params[] = $f['jobOpeningId'];
+    }
+
+    $whereSql = implode(' AND ', $where);
+    $countStmt = $db->prepare("SELECT COUNT(*) FROM candidates c JOIN job_openings j ON c.job_opening_id = j.id WHERE $whereSql");
+    $countStmt->execute($params);
+    $total = (int)$countStmt->fetchColumn();
+
+    $offset = ($f['page'] - 1) * $f['perPage'];
+    $dataStmt = $db->prepare("
+        SELECT c.id, c.first_name, c.last_name, c.candidate_code, c.status, c.created_at, c.updated_at,
+               j.id AS job_id, j.title AS job_title, j.job_code
+        FROM candidates c
+        JOIN job_openings j ON c.job_opening_id = j.id
+        WHERE $whereSql
+        ORDER BY c.updated_at DESC, c.id DESC
+        LIMIT {$f['perPage']} OFFSET {$offset}
     ");
-    echo json_encode(['data' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+    $dataStmt->execute($params);
+    $rawRows = $dataStmt->fetchAll(PDO::FETCH_ASSOC);
+    $hiredMap = fetchCandidateTransitionTimestamps($db, array_column($rawRows, 'id'), 'Hired');
+
+    $rows = array_map(fn(array $r): array => [
+        'id' => (int)$r['id'],
+        'first_name' => $r['first_name'],
+        'last_name' => $r['last_name'],
+        'candidate_code' => $r['candidate_code'],
+        'status' => $r['status'],
+        'created_at' => $r['created_at'],
+        'hired_at' => $hiredMap[(int)$r['id']] ?? (!empty($r['updated_at']) ? $r['updated_at'] : null),
+        'job_opening' => [
+            'id' => (int)$r['job_id'],
+            'title' => $r['job_title'],
+            'job_code' => $r['job_code'],
+        ],
+    ], $rawRows);
+
+    echo json_encode([
+        'data' => $rows,
+        'summary' => ['total' => $total],
+        'meta' => formatRecruitmentPaginationMeta($total, $f['page'], $f['perPage']),
+    ]);
 });
 
 Router::get('/api/reports/recruitment/time-to-hire', function() {
@@ -703,10 +993,88 @@ Router::get('/api/reports/recruitment/time-to-hire', function() {
     if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
         return;
     }
-    echo json_encode(['data' => [
-        ['label' => 'Software Engineer', 'value' => 25],
-        ['label' => 'Marketing Manager', 'value' => 15],
-    ]]);
+
+    $f = parseRecruitmentReportFilters();
+    $where = ["c.deleted_at IS NULL", "j.deleted_at IS NULL", "c.status = 'Hired'"];
+    $params = [];
+
+    if ($f['dateFrom'] !== null) {
+        $where[] = "DATE(c.created_at) >= ?";
+        $params[] = $f['dateFrom'];
+    }
+    if ($f['dateTo'] !== null) {
+        $where[] = "DATE(c.created_at) <= ?";
+        $params[] = $f['dateTo'];
+    }
+    if ($f['jobOpeningId'] !== null) {
+        $where[] = "c.job_opening_id = ?";
+        $params[] = $f['jobOpeningId'];
+    }
+
+    $whereSql = implode(' AND ', $where);
+    $allStmt = $db->prepare("
+        SELECT c.id, c.first_name, c.last_name, c.candidate_code, c.created_at, c.updated_at,
+               j.id AS job_id, j.title AS job_title, j.job_code
+        FROM candidates c
+        JOIN job_openings j ON c.job_opening_id = j.id
+        WHERE $whereSql
+        ORDER BY c.updated_at DESC, c.id DESC
+    ");
+    $allStmt->execute($params);
+    $allRows = $allStmt->fetchAll(PDO::FETCH_ASSOC);
+    $total = count($allRows);
+    $hiredMap = fetchCandidateTransitionTimestamps($db, array_column($allRows, 'id'), 'Hired');
+
+    $durations = [];
+    $enrichedAll = [];
+    foreach ($allRows as $r) {
+        $cid = (int)$r['id'];
+        $hiredAt = $hiredMap[$cid] ?? (!empty($r['updated_at']) ? (string)$r['updated_at'] : null);
+        $daysToHire = null;
+        if (!empty($r['created_at']) && !empty($hiredAt)) {
+            $cTs = strtotime(substr((string)$r['created_at'], 0, 10));
+            $hTs = strtotime(substr($hiredAt, 0, 10));
+            if ($cTs !== false && $hTs !== false && $hTs >= $cTs) {
+                $daysToHire = (int)round(($hTs - $cTs) / 86400);
+                $durations[] = $daysToHire;
+            }
+        }
+        $enrichedAll[] = [
+            'id' => $cid,
+            'first_name' => $r['first_name'],
+            'last_name' => $r['last_name'],
+            'candidate_code' => $r['candidate_code'],
+            'created_at' => $r['created_at'],
+            'hired_at' => $hiredAt,
+            'days_to_hire' => $daysToHire,
+            'job_opening' => [
+                'id' => (int)$r['job_id'],
+                'title' => $r['job_title'],
+                'job_code' => $r['job_code'],
+            ],
+        ];
+    }
+
+    $avgDays = !empty($durations) ? round(array_sum($durations) / count($durations), 1) : null;
+    $minDays = !empty($durations) ? min($durations) : null;
+    $maxDays = !empty($durations) ? max($durations) : null;
+    $offset = ($f['page'] - 1) * $f['perPage'];
+    $pagedRows = array_slice($enrichedAll, $offset, $f['perPage']);
+
+    echo json_encode([
+        'data' => $pagedRows,
+        'calculation_note' => 'Days to hire is calculated from candidate application date (created_at) to Hired status timestamp.',
+        'summary' => [
+            'total_hired' => $total,
+            'avg_days_to_hire' => $avgDays,
+            'min_days_to_hire' => $minDays,
+            'max_days_to_hire' => $maxDays,
+            'average_days_to_hire' => $avgDays,
+            'minimum_days_to_hire' => $minDays,
+            'maximum_days_to_hire' => $maxDays,
+        ],
+        'meta' => formatRecruitmentPaginationMeta($total, $f['page'], $f['perPage']),
+    ]);
 });
 
 Router::get('/api/reports/recruitment/hiring-cost', function() {
@@ -714,10 +1082,79 @@ Router::get('/api/reports/recruitment/hiring-cost', function() {
     if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.reports.view', 'Unauthorized: You do not have permission to view recruitment reports.')) {
         return;
     }
-    echo json_encode(['data' => [
-        ['label' => 'Software Engineer', 'value' => 2500],
-        ['label' => 'Marketing Manager', 'value' => 1500],
-    ]]);
+
+    $f = parseRecruitmentReportFilters();
+    $where = ["ol.deleted_at IS NULL", "c.deleted_at IS NULL", "j.deleted_at IS NULL", "ol.offer_status = 'Accepted'"];
+    $params = [];
+
+    if ($f['dateFrom'] !== null) {
+        $where[] = "ol.offer_date >= ?";
+        $params[] = $f['dateFrom'];
+    }
+    if ($f['dateTo'] !== null) {
+        $where[] = "ol.offer_date <= ?";
+        $params[] = $f['dateTo'];
+    }
+    if ($f['jobOpeningId'] !== null) {
+        $where[] = "ol.job_opening_id = ?";
+        $params[] = $f['jobOpeningId'];
+    }
+
+    $whereSql = implode(' AND ', $where);
+    $baseFrom = "FROM offer_letters ol JOIN candidates c ON ol.candidate_id = c.id JOIN job_openings j ON ol.job_opening_id = j.id";
+
+    $sumStmt = $db->prepare("
+        SELECT COUNT(*) AS total_offers,
+               COALESCE(SUM(CASE WHEN ol.salary_amount IS NOT NULL THEN ol.salary_amount ELSE 0 END), 0) AS total_salary,
+               AVG(ol.salary_amount) AS avg_salary
+        $baseFrom
+        WHERE $whereSql
+    ");
+    $sumStmt->execute($params);
+    $sumRow = $sumStmt->fetch(PDO::FETCH_ASSOC) ?: ['total_offers' => 0, 'total_salary' => 0, 'avg_salary' => null];
+    $total = (int)$sumRow['total_offers'];
+
+    $offset = ($f['page'] - 1) * $f['perPage'];
+    $dataStmt = $db->prepare("
+        SELECT ol.id, ol.offer_code, ol.offer_date, ol.salary_amount, ol.salary_currency, ol.salary_frequency,
+               c.id AS cand_id, c.first_name, c.last_name, c.candidate_code,
+               j.id AS job_id, j.title AS job_title, j.job_code
+        $baseFrom
+        WHERE $whereSql
+        ORDER BY ol.offer_date DESC, ol.id DESC
+        LIMIT {$f['perPage']} OFFSET {$offset}
+    ");
+    $dataStmt->execute($params);
+    $rows = array_map(fn(array $r): array => [
+        'id' => (int)$r['id'],
+        'offer_code' => $r['offer_code'],
+        'offer_date' => $r['offer_date'],
+        'salary_amount' => $r['salary_amount'] !== null ? (float)$r['salary_amount'] : null,
+        'salary_currency' => $r['salary_currency'],
+        'salary_frequency' => $r['salary_frequency'],
+        'candidate' => [
+            'id' => (int)$r['cand_id'],
+            'first_name' => $r['first_name'],
+            'last_name' => $r['last_name'],
+            'candidate_code' => $r['candidate_code'],
+        ],
+        'job_opening' => [
+            'id' => (int)$r['job_id'],
+            'title' => $r['job_title'],
+            'job_code' => $r['job_code'],
+        ],
+    ], $dataStmt->fetchAll(PDO::FETCH_ASSOC));
+
+    echo json_encode([
+        'data' => $rows,
+        'disclaimer' => 'Based on accepted offer letters only; excludes soft-deleted offers, candidates, and job openings.',
+        'summary' => [
+            'total_accepted_offers' => $total,
+            'total_offered_salary' => $total > 0 ? round((float)$sumRow['total_salary'], 2) : 0,
+            'avg_offered_salary' => ($total > 0 && $sumRow['avg_salary'] !== null) ? round((float)$sumRow['avg_salary'], 2) : 0,
+        ],
+        'meta' => formatRecruitmentPaginationMeta($total, $f['page'], $f['perPage']),
+    ]);
 });
 
 // ==========================================

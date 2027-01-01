@@ -235,7 +235,7 @@ const OnboardingDetails = () => {
             <h1 style={{ margin: 0 }}>Onboarding Details</h1>
             {getStatusBadge(onboarding.status)}
           </div>
-          <p>Candidate: {onboarding.candidate?.full_name} | Joining: {new Date(onboarding.joining_date).toLocaleDateString()}</p>
+          <p>Candidate: {onboarding.candidate?.full_name}{onboarding.candidate?.candidate_code ? ` (${onboarding.candidate.candidate_code})` : ''} | Joining: {new Date(onboarding.joining_date).toLocaleDateString()}</p>
         </div>
         
         {onboarding.status !== 'Completed' && onboarding.status !== 'Cancelled' && (
@@ -270,6 +270,10 @@ const OnboardingDetails = () => {
         <div className="detail-card">
           <h3>Candidate Information</h3>
           <div className="detail-grid">
+             <div className="detail-item">
+               <span className="detail-label">Candidate Code</span>
+               <span className="detail-value">{onboarding.candidate?.candidate_code || '—'}</span>
+             </div>
              <div className="detail-item">
                <span className="detail-label">Name</span>
                <span className="detail-value">{onboarding.candidate?.full_name}</span>

@@ -425,8 +425,228 @@ try {
         );
     }
 
+    // 17. Project Assignment Notifications
+    $countProjNotif = function (int $uid, int $projectId) use ($db): int {
+        $st = $db->prepare("SELECT COUNT(*) FROM notifications WHERE notifiable_id = ? AND type = 'project_assigned' AND data LIKE ?");
+        $st->execute([$uid, '%"project_id":' . $projectId . '%']);
+        return (int)$st->fetchColumn();
+    };
+    $getLatestProjNotif = function (int $uid, int $projectId) use ($db): ?array {
+        $st = $db->prepare("SELECT * FROM notifications WHERE notifiable_id = ? AND type = 'project_assigned' AND data LIKE ? ORDER BY created_at DESC LIMIT 1");
+        $st->execute([$uid, '%"project_id":' . $projectId . '%']);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
+    };
+
+    // 17a. Direct reportee creation notification (HR Admin A -> direct reportee hrExecA)
+    $directProjRes = apiReq('POST', '/api/projects', $hrAdminA['token'], [
+        'name' => "NotifDirect $suffix",
+        'manager_id' => $hrExecA['eid'],
+    ]);
+    $directNotifPid = (int)($directProjRes['body']['id'] ?? 0);
+    if ($directNotifPid > 0) $createdProjects[] = $directNotifPid;
+    $directNotifRow = $getLatestProjNotif($hrExecA['uid'], $directNotifPid);
+    $directNotifData = $directNotifRow ? json_decode((string)$directNotifRow['data'], true) : [];
+    assertTrue(
+        ($directProjRes['status'] === 200 || $directProjRes['status'] === 201)
+        && $directNotifPid > 0
+        && $countProjNotif($hrExecA['uid'], $directNotifPid) === 1
+        && (int)($directNotifRow['notifiable_id'] ?? 0) === $hrExecA['uid']
+        && ($directNotifData['title'] ?? '') === 'Project Assigned'
+        && ($directNotifData['action_url'] ?? '') === '/projects'
+        && (int)($directNotifData['project_id'] ?? 0) === $directNotifPid
+        && (int)($directNotifData['manager_id'] ?? 0) === $hrExecA['eid']
+        && $countProjNotif($hrAdminA['uid'], $directNotifPid) === 0
+        && $countProjNotif($mgrB['uid'], $directNotifPid) === 0,
+        '17a. HR Admin creates project for direct reportee: assigned recipient notified with users.id, actor & unrelated excluded',
+        $directProjRes
+    );
+
+    // 17b. Indirect reportee creation notification (createdValidPid assigned to subMgrA earlier)
+    $indirectNotifRow = $getLatestProjNotif($subMgrA['uid'], $createdValidPid);
+    assertTrue(
+        $createdValidPid > 0
+        && $countProjNotif($subMgrA['uid'], $createdValidPid) === 1
+        && (int)($indirectNotifRow['notifiable_id'] ?? 0) === $subMgrA['uid']
+        && $countProjNotif($hrAdminA['uid'], $createdValidPid) === 0
+        && $countProjNotif($mgrA['uid'], $createdValidPid) === 0
+        && $countProjNotif($mgrB['uid'], $createdValidPid) === 0,
+        '17b. HR Admin creates project for indirect reportee: only indirect Manager notified'
+    );
+
+    // 17c. Editing unrelated project fields does NOT create another assignment notification
+    $editUnrelated = apiReq('PUT', "/api/projects/$createdValidPid", $hrAdminA['token'], [
+        'description' => 'Updated unrelated field',
+    ]);
+    assertTrue(
+        $editUnrelated['status'] === 200
+        && $countProjNotif($subMgrA['uid'], $createdValidPid) === 1,
+        '17c. Editing unrelated project fields does not create duplicate assignment notification'
+    );
+
+    // 17d. Reassignment notifies newly assigned Manager (mgrA) and does NOT re-notify previous Manager (subMgrA)
+    $reassignRes = apiReq('PUT', "/api/projects/$createdValidPid", $hrAdminA['token'], [
+        'manager_id' => $mgrA['eid'],
+    ]);
+    assertTrue(
+        $reassignRes['status'] === 200
+        && $countProjNotif($mgrA['uid'], $createdValidPid) === 1
+        && $countProjNotif($subMgrA['uid'], $createdValidPid) === 1
+        && $countProjNotif($hrAdminA['uid'], $createdValidPid) === 0,
+        '17d. Reassignment notifies newly assigned Manager only, not previous Manager or actor'
+    );
+
+    // 17e. Self-assignment does NOT create self-notification
+    $selfProjRes = apiReq('POST', '/api/projects', $hrAdminA['token'], [
+        'name' => "SelfAssign $suffix",
+        'manager_id' => $hrAdminA['eid'],
+    ]);
+    $selfProjId = (int)($selfProjRes['body']['id'] ?? 0);
+    if ($selfProjId > 0) $createdProjects[] = $selfProjId;
+    assertTrue(
+        ($selfProjRes['status'] === 200 || $selfProjRes['status'] === 201)
+        && $countProjNotif($hrAdminA['uid'], $selfProjId) === 0,
+        '17e. Self-assignment does not create self-notification'
+    );
+
+    // 17f. Unlinked Manager (user_id IS NULL) does not cause project assignment to fail
+    $unlinkedMgrEmp = $mkUser('PULM', 'Manager', $hrAdminA['eid'], true);
+    $db->prepare("UPDATE employees SET user_id = NULL WHERE id = ?")->execute([$unlinkedMgrEmp['eid']]);
+    $unlinkedProjRes = apiReq('POST', '/api/projects', $hrAdminA['token'], [
+        'name' => "UnlinkedMgrProj $suffix",
+        'manager_id' => $unlinkedMgrEmp['eid'],
+    ]);
+    $unlinkedProjId = (int)($unlinkedProjRes['body']['id'] ?? 0);
+    if ($unlinkedProjId > 0) $createdProjects[] = $unlinkedProjId;
+    assertTrue(
+        ($unlinkedProjRes['status'] === 200 || $unlinkedProjRes['status'] === 201)
+        && $unlinkedProjId > 0
+        && $countProjNotif($unlinkedMgrEmp['uid'], $unlinkedProjId) === 0,
+        '17f. Assigning unlinked Manager (user_id=NULL) succeeds without error or notification'
+    );
+
+    // 17g. Duplicate unread notification suppression & notification failure safety
+    require_once "$backendDir/routes_notifications.php";
+    require_once "$backendDir/routes_projects.php";
+    $dupOk = createUserNotification(
+        $db,
+        $mgrA['uid'],
+        'project_assigned',
+        'Project Assigned',
+        "You have been assigned as Project Manager for ValidAssign $suffix.",
+        '/projects',
+        ['project_id' => $createdValidPid, 'project_name' => "ValidAssign $suffix", 'manager_id' => $mgrA['eid']]
+    );
+    assertTrue(
+        $dupOk && $countProjNotif($mgrA['uid'], $createdValidPid) === 1,
+        '17g. Duplicate unread project_assigned notification is suppressed'
+    );
+
+    // Verify notification helper never throws even if notification insert fails (e.g. non-existent user)
+    $noThrow = true;
+    try {
+        notifyProjectManagerAssigned($db, 99999999, $hrAdminA['uid'], $createdValidPid, 'Safe Test');
+    } catch (\Throwable $e) {
+        $noThrow = false;
+    }
+    assertTrue($noThrow, '17h. Notification failure/missing target never throws or invalidates project operation');
+
+    // 18. Timesheet Records vs Project Utilization Scope Alignment
+    // Log hours on projIndirectA (managed by mgrA) by:
+    // - hrAdminA (3h, superior)
+    // - hrExecA (2h, superior)
+    // - mgrA (4h, self)
+    // - empB (7h, unrelated hierarchy)
+    // Existing baseline on projIndirectA: empA (5h billable + 1h non-billable = 6h)
+    $mkTimesheet($hrAdminA['eid'], $projIndirectA, 3.0, 0.0);
+    $mkTimesheet($hrExecA['eid'], $projIndirectA, 2.0, 0.0);
+    $mkTimesheet($mgrA['eid'], $projIndirectA, 4.0, 0.0);
+    $mkTimesheet($empB['eid'], $projIndirectA, 7.0, 0.0);
+
+    $sumTsHours = function (array $rows): float {
+        $sum = 0.0;
+        foreach ($rows as $r) {
+            $sum += (float)($r['hours'] ?? 0);
+        }
+        return $sum;
+    };
+    $sumUtilHours = function (array $body): float {
+        return (float)($body['billable'] ?? 0) + (float)($body['non_billable'] ?? 0);
+    };
+
+    // Manager A Team: sees reportee empA (6h) only; excludes mgrA self (4h), superior hrExecA (2h), hrAdminA (3h), and empB (7h + 10h)
+    $mgrTsRes = apiReq('GET', '/api/timesheets', $mgrA['token']);
+    $mgrUtilRes = apiReq('GET', '/api/projects-utilization', $mgrA['token']);
+    $mgrTsTotal = $sumTsHours($mgrTsRes['body']['data'] ?? []);
+    $mgrUtilTotal = $sumUtilHours($mgrUtilRes['body'] ?? []);
+    assertTrue(
+        $mgrTsRes['status'] === 200
+        && $mgrUtilRes['status'] === 200
+        && abs($mgrTsTotal - 6.0) < 0.01
+        && abs($mgrUtilTotal - 6.0) < 0.01,
+        "18a. Manager A Team Timesheet Records ($mgrTsTotal) and Project Utilization ($mgrUtilTotal) both include reportees only (6h) and exclude self/superiors/unrelated"
+    );
+
+    // Manager A My: sees own 4h only
+    $mgrTsMineRes = apiReq('GET', '/api/timesheets?scope=mine', $mgrA['token']);
+    $mgrUtilMineRes = apiReq('GET', '/api/projects-utilization?scope=mine', $mgrA['token']);
+    assertTrue(
+        $mgrTsMineRes['status'] === 200
+        && $mgrUtilMineRes['status'] === 200
+        && abs($sumTsHours($mgrTsMineRes['body']['data'] ?? []) - 4.0) < 0.01
+        && abs($sumUtilHours($mgrUtilMineRes['body'] ?? []) - 4.0) < 0.01,
+        '18a-mine. Manager A My Timesheet Records and Project Utilization both return own hours only (4h)'
+    );
+
+    // HR Executive A: Team = reportees only (mgrA 4h + empA 6h = 10h); My = own 2h only
+    $hreTsRes = apiReq('GET', '/api/timesheets', $hrExecA['token']);
+    $hreUtilRes = apiReq('GET', '/api/projects-utilization', $hrExecA['token']);
+    $hreTsTotal = $sumTsHours($hreTsRes['body']['data'] ?? []);
+    $hreUtilTotal = $sumUtilHours($hreUtilRes['body'] ?? []);
+    $hreTsMine = apiReq('GET', '/api/timesheets?scope=mine', $hrExecA['token']);
+    $hreUtilMine = apiReq('GET', '/api/projects-utilization?scope=mine', $hrExecA['token']);
+    assertTrue(
+        $hreTsRes['status'] === 200
+        && $hreUtilRes['status'] === 200
+        && abs($hreTsTotal - 10.0) < 0.01
+        && abs($hreUtilTotal - 10.0) < 0.01
+        && abs($sumTsHours($hreTsMine['body']['data'] ?? []) - 2.0) < 0.01
+        && abs($sumUtilHours($hreUtilMine['body'] ?? []) - 2.0) < 0.01,
+        "18b. HR Executive A Team ($hreTsTotal/$hreUtilTotal=10h) and My (2h) match across Records and Utilization"
+    );
+
+    // HR Admin A: Team = reportees only (hrExecA 2h + mgrA 4h + empA 6h = 12h); My = own 3h only
+    $hraTsRes = apiReq('GET', '/api/timesheets', $hrAdminA['token']);
+    $hraUtilRes = apiReq('GET', '/api/projects-utilization', $hrAdminA['token']);
+    $hraTsTotal = $sumTsHours($hraTsRes['body']['data'] ?? []);
+    $hraUtilTotal = $sumUtilHours($hraUtilRes['body'] ?? []);
+    $hraTsMine = apiReq('GET', '/api/timesheets?scope=mine', $hrAdminA['token']);
+    $hraUtilMine = apiReq('GET', '/api/projects-utilization?scope=mine', $hrAdminA['token']);
+    assertTrue(
+        $hraTsRes['status'] === 200
+        && $hraUtilRes['status'] === 200
+        && abs($hraTsTotal - 12.0) < 0.01
+        && abs($hraUtilTotal - 12.0) < 0.01
+        && abs($sumTsHours($hraTsMine['body']['data'] ?? []) - 3.0) < 0.01
+        && abs($sumUtilHours($hraUtilMine['body'] ?? []) - 3.0) < 0.01,
+        "18c. HR Admin A Team ($hraTsTotal/$hraUtilTotal=12h) and My (3h) match across Records and Utilization"
+    );
+
+    // Employee A: own only = 6h
+    $empTsRes = apiReq('GET', '/api/timesheets', $empA['token']);
+    $empUtilRes = apiReq('GET', '/api/projects-utilization', $empA['token']);
+    assertTrue(
+        abs($sumTsHours($empTsRes['body']['data'] ?? []) - 6.0) < 0.01
+        && abs($sumUtilHours($empUtilRes['body'] ?? []) - 6.0) < 0.01,
+        '18d. Employee A sees own records and utilization only (6h)'
+    );
+
     echo "\nSUMMARY: Passed=$passed Failed=$failed\n";
 } finally {
+    if (!empty($createdUsers)) {
+        $inU = implode(',', array_map('intval', $createdUsers));
+        $db->exec("DELETE FROM notifications WHERE notifiable_id IN ($inU)");
+    }
     foreach ($createdTimesheets as $id) {
         $db->prepare("DELETE FROM timesheets WHERE id = ?")->execute([$id]);
     }

@@ -53,8 +53,12 @@ $port = 18113;
 $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'hrms_doc_s10a_' . uniqid();
 @mkdir($tmpDir, 0777, true);
 $routerScript = $tmpDir . DIRECTORY_SEPARATOR . 'router.php';
-$sampleFile = $tmpDir . DIRECTORY_SEPARATOR . 'sample.txt';
-file_put_contents($sampleFile, "Stage 10A test document content\n");
+$sampleFile = $tmpDir . DIRECTORY_SEPARATOR . 'sample.pdf';
+file_put_contents($sampleFile, "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+$spoofPdf = $tmpDir . DIRECTORY_SEPARATOR . 'spoof.pdf';
+file_put_contents($spoofPdf, "<?php echo 'pwn'; ?>\n");
+$badTxt = $tmpDir . DIRECTORY_SEPARATOR . 'bad.txt';
+file_put_contents($badTxt, "plain text unsupported\n");
 
 $cfg = [
     'host' => $dbHost,
@@ -149,7 +153,7 @@ $createdDesigId = null;
 try {
     $suffix = (string)time() . '_' . rand(100, 999);
     $roleIds = [];
-    foreach (['Super Admin', 'HR Admin', 'Manager', 'Employee'] as $rName) {
+    foreach (['Super Admin', 'HR Admin', 'HR Executive', 'Manager', 'Employee', 'Finance/Payroll Admin'] as $rName) {
         $stmt = $db->prepare("SELECT id FROM roles WHERE name = ? LIMIT 1");
         $stmt->execute([$rName]);
         $rid = $stmt->fetchColumn();
@@ -191,17 +195,22 @@ try {
 
     $superAdmin = $createUserAndEmp('sa', 'Super Admin', null, true);
     $hrAdminA = $createUserAndEmp('hra', 'HR Admin', null, true);
-    $mgrA1 = $createUserAndEmp('ma1', 'Manager', $hrAdminA['employee_id'], true);
+    $hrExecA = $createUserAndEmp('hre', 'HR Executive', $hrAdminA['employee_id'], true);
+    $mgrA1 = $createUserAndEmp('ma1', 'Manager', $hrExecA['employee_id'], true);
     $empA2 = $createUserAndEmp('ea2', 'Employee', $mgrA1['employee_id'], true);
+    $empA3 = $createUserAndEmp('ea3', 'Employee', $empA2['employee_id'], true);
     $hrAdminB = $createUserAndEmp('hrb', 'HR Admin', null, true);
     $empB1 = $createUserAndEmp('eb1', 'Employee', $hrAdminB['employee_id'], true);
+    $finUser = $createUserAndEmp('fin', 'Finance/Payroll Admin', null, true);
     $unlinkedHrAdmin = $createUserAndEmp('uhra', 'HR Admin', null, false);
+    $unlinkedHrExec = $createUserAndEmp('uhre', 'HR Executive', null, false);
 
-    $uploadFor = function (int $userId, ?int $empId, string $name, string $cat = 'Identity') use ($sampleFile, $backendDir, &$createdDocIds, &$createdFiles): array {
+    $uploadFor = function (int $userId, ?int $empId, string $name, string $cat = 'Identity', ?string $customFile = null, string $mime = 'application/pdf', string $postName = 'sample.pdf') use ($sampleFile, $backendDir, &$createdDocIds, &$createdFiles): array {
+        $useFile = $customFile ?? $sampleFile;
         $post = [
             'document_name' => $name,
             'document_category' => $cat,
-            'file' => new CURLFile($sampleFile, 'text/plain', 'sample.txt'),
+            'file' => new CURLFile($useFile, $mime, $postName),
         ];
         if ($empId !== null) {
             $post['employee_id'] = (string)$empId;
@@ -226,7 +235,8 @@ try {
     $docA1Id = (int)($upA1['body']['data']['id'] ?? 0);
 
     $upA2 = $uploadFor($hrAdminA['user_id'], $empA2['employee_id'], "A2Cert_$suffix", 'Certificate');
-    assertTrue($upA2['status'] === 200, 'HR Admin A uploads for indirect reportee (200)', $upA2);
+    $a2FilePath = !empty($upA2['body']['data']['file_path']) ? ($backendDir . DIRECTORY_SEPARATOR . $upA2['body']['data']['file_path']) : '';
+    assertTrue($upA2['status'] === 200 && $a2FilePath !== '' && file_exists($a2FilePath), 'HR Admin A uploads for indirect reportee and file persists on disk (200)', $upA2);
     $docA2Id = (int)($upA2['body']['data']['id'] ?? 0);
 
     $upB1Fail = $uploadFor($hrAdminA['user_id'], $empB1['employee_id'], "B1Fail_$suffix");
@@ -243,13 +253,16 @@ try {
     $extractDocIds = fn(array $res): array => array_map(fn($r) => (int)$r['id'], $res['body']['data'] ?? []);
     $listA = apiCall('GET', '/api/documents', $hrAdminA['user_id']);
     $idsA = $extractDocIds($listA);
+    assertTrue($listA['status'] === 200 && in_array($docOwnId, $idsA, true) && in_array($docA1Id, $idsA, true) && in_array($docA2Id, $idsA, true) && !in_array($docB1Id, $idsA, true), 'HR Admin A lists own + reportees docs only (excludes B1)', $listA);
+
+    // Verify uploader JOIN uses employees.user_id = documents.uploaded_by
+    $a2Listed = null;
+    foreach (($listA['body']['data'] ?? []) as $row) {
+        if ((int)$row['id'] === $docA2Id) { $a2Listed = $row; break; }
+    }
     assertTrue(
-        $listA['status'] === 200
-        && in_array($docOwnId, $idsA, true)
-        && in_array($docA1Id, $idsA, true)
-        && in_array($docA2Id, $idsA, true)
-        && !in_array($docB1Id, $idsA, true),
-        'HR Admin A lists own + reportees docs only (excludes B1)',
+        $a2Listed !== null && ($a2Listed['uploader']['first_name'] ?? '') === 'S10D_hra',
+        'Uploader metadata resolves via employees.user_id = documents.uploaded_by',
         $listA
     );
     assertTrue(apiCall('GET', '/api/documents?employee_id=' . $empB1['employee_id'], $hrAdminA['user_id'])['status'] === 403, 'HR Admin A blocked from ?employee_id=B1 (403)');
@@ -257,10 +270,64 @@ try {
     $listUnlinked = apiCall('GET', '/api/documents', $unlinkedHrAdmin['user_id']);
     assertTrue($listUnlinked['status'] === 200 && empty($listUnlinked['body']['data']), 'Unlinked HR Admin gets empty document list');
 
-    // 3. Employee & Manager & Super Admin preserved
+    // 2b. HR Executive hierarchy scope (self + direct/indirect reportees; no delete)
+    $listHre = apiCall('GET', '/api/documents', $hrExecA['user_id']);
+    $idsHre = $extractDocIds($listHre);
+    assertTrue(
+        $listHre['status'] === 200 && in_array($docA1Id, $idsHre, true) && in_array($docA2Id, $idsHre, true) && !in_array($docOwnId, $idsHre, true) && !in_array($docB1Id, $idsHre, true),
+        'HR Executive A sees direct & indirect reportees docs only (excludes HR Admin & B1)',
+        $listHre
+    );
+    $upHreA2 = $uploadFor($hrExecA['user_id'], $empA2['employee_id'], "HreA2_$suffix");
+    $docHreA2Id = (int)($upHreA2['body']['data']['id'] ?? 0);
+    assertTrue($upHreA2['status'] === 200, 'HR Executive A uploads for indirect reportee (200)', $upHreA2);
+    assertTrue($uploadFor($hrExecA['user_id'], $empB1['employee_id'], "HreB1Fail_$suffix")['status'] === 403, 'HR Executive A blocked from uploading for B1 (403)');
+    $dlHre = apiCall('GET', "/api/documents/$docA2Id/download", $hrExecA['user_id']);
+    assertTrue($dlHre['status'] === 200, 'HR Executive A downloads reportee doc (200)', $dlHre);
+    assertTrue(apiCall('GET', "/api/documents/$docB1Id/download", $hrExecA['user_id'])['status'] === 403, 'HR Executive A blocked from downloading B1 doc (403)');
+    assertTrue(apiCall('DELETE', "/api/documents/$docHreA2Id", $hrExecA['user_id'])['status'] === 403, 'HR Executive A denied DELETE /api/documents/{id} (403)');
+    assertTrue(apiCall('GET', '/api/documents', $unlinkedHrExec['user_id'])['status'] === 200 && empty(apiCall('GET', '/api/documents', $unlinkedHrExec['user_id'])['body']['data']), 'Unlinked HR Executive gets empty document list');
+    assertTrue($uploadFor($unlinkedHrExec['user_id'], null, "UnlHreFail_$suffix")['status'] === 403, 'Unlinked HR Executive upload fails closed (403)');
+
+    // 3. Employee & Manager & Finance & Super Admin preserved
     $listEmpA2 = apiCall('GET', '/api/documents?category=Certificate', $empA2['user_id']);
     $idsEmpA2 = $extractDocIds($listEmpA2);
     assertTrue($listEmpA2['status'] === 200 && in_array($docA2Id, $idsEmpA2, true) && !in_array($docA1Id, $idsEmpA2, true), 'Employee A2 lists own certificates (200)');
+
+    $upEmpSelf = $uploadFor($empA2['user_id'], null, "EmpSelf_$suffix");
+    $docEmpSelfId = (int)($upEmpSelf['body']['data']['id'] ?? 0);
+    assertTrue($upEmpSelf['status'] === 200 && (int)($upEmpSelf['body']['data']['employee_id'] ?? 0) === $empA2['employee_id'], 'Employee A2 uploads own document and sees it in list', $upEmpSelf);
+    assertTrue($uploadFor($empA2['user_id'], $empB1['employee_id'], "EmpB1Fail_$suffix")['status'] === 403, 'Employee A2 blocked from uploading for another employee (403)');
+
+    $listFin = apiCall('GET', '/api/documents', $finUser['user_id']);
+    $idsFin = $extractDocIds($listFin);
+    assertTrue($listFin['status'] === 200 && !in_array($docA2Id, $idsFin, true) && !in_array($docB1Id, $idsFin, true), 'Finance/Payroll Admin retains self-only restriction');
+    assertTrue(apiCall('GET', "/api/documents/$docA2Id/download", $finUser['user_id'])['status'] === 403, 'Finance/Payroll Admin blocked from downloading another employee doc (403)');
+    assertTrue($uploadFor($finUser['user_id'], null, "FinUploadFail_$suffix")['status'] === 403, 'Finance/Payroll Admin denied upload (403)');
+
+    // Manager upload allowed for self, direct reportee, and indirect reportee; blocked outside hierarchy
+    $upMgrSelf = $uploadFor($mgrA1['user_id'], null, "MgrSelfUpload_$suffix");
+    $docMgrSelfId = (int)($upMgrSelf['body']['data']['id'] ?? 0);
+    assertTrue($upMgrSelf['status'] === 200 && (int)($upMgrSelf['body']['data']['employee_id'] ?? 0) === $mgrA1['employee_id'], 'Manager allowed upload for self (200)', $upMgrSelf);
+
+    $upMgrDirect = $uploadFor($mgrA1['user_id'], $empA2['employee_id'], "MgrDirectUpload_$suffix");
+    $docMgrDirectId = (int)($upMgrDirect['body']['data']['id'] ?? 0);
+    assertTrue($upMgrDirect['status'] === 200 && (int)($upMgrDirect['body']['data']['employee_id'] ?? 0) === $empA2['employee_id'], 'Manager allowed upload for direct reportee (200)', $upMgrDirect);
+
+    $upMgrIndirect = $uploadFor($mgrA1['user_id'], $empA3['employee_id'], "MgrIndirectUpload_$suffix");
+    $docMgrIndirectId = (int)($upMgrIndirect['body']['data']['id'] ?? 0);
+    assertTrue($upMgrIndirect['status'] === 200 && (int)($upMgrIndirect['body']['data']['employee_id'] ?? 0) === $empA3['employee_id'], 'Manager allowed upload for indirect reportee (200)', $upMgrIndirect);
+
+    assertTrue($uploadFor($mgrA1['user_id'], $empB1['employee_id'], "MgrOutUploadFail_$suffix")['status'] === 403, 'Manager blocked from uploading for unrelated employee (403)');
+    assertTrue(apiCall('GET', "/api/documents/$docMgrIndirectId/download", $mgrA1['user_id'])['status'] === 200, 'Manager downloads authorized indirect reportee doc (200)');
+    $upSaB1 = $uploadFor($superAdmin['user_id'], $empB1['employee_id'], "SaB1_$suffix");
+    $docSaB1Id = (int)($upSaB1['body']['data']['id'] ?? 0);
+    assertTrue($upSaB1['status'] === 200 && $docSaB1Id > 0, 'Super Admin allowed org-wide upload (200)', $upSaB1);
+
+    // 3b. Upload validation (unsupported .txt and spoofed .pdf)
+    $upBadTxt = $uploadFor($hrAdminA['user_id'], $empA2['employee_id'], "BadTxt_$suffix", 'Identity', $badTxt, 'text/plain', 'bad.txt');
+    $upSpoof  = $uploadFor($hrAdminA['user_id'], $empA2['employee_id'], "SpoofPdf_$suffix", 'Identity', $spoofPdf, 'application/pdf', 'spoof.pdf');
+    assertTrue($upBadTxt['status'] === 422 && $upSpoof['status'] === 422, 'Unsupported (.txt) and MIME-spoofed (.pdf) uploads rejected with 422');
 
     $listMgrA1 = apiCall('GET', '/api/documents', $mgrA1['user_id']);
     $idsMgrA1 = $extractDocIds($listMgrA1);
@@ -279,7 +346,15 @@ try {
 
     assertTrue(apiCall('DELETE', "/api/documents/$docB1Id", $hrAdminA['user_id'])['status'] === 403, 'HR Admin A blocked from deleting B1 doc (403)');
     assertTrue(apiCall('DELETE', "/api/documents/$docA1Id", $empA2['user_id'])['status'] === 403, 'Employee A2 blocked from deleting A1 doc by ID (403)');
+    assertTrue(apiCall('DELETE', "/api/documents/$docEmpSelfId", $empA2['user_id'])['status'] === 403, 'Employee A2 blocked from deleting own uploaded doc (403)');
+    assertTrue(apiCall('DELETE', "/api/documents/$docA1Id", $mgrA1['user_id'])['status'] === 403, 'Manager A1 blocked from deleting reportee doc without documents.delete (403)');
+    assertTrue(apiCall('DELETE', "/api/documents/$docMgrSelfId", $mgrA1['user_id'])['status'] === 403, 'Manager A1 blocked from deleting own uploaded doc without documents.delete (403)');
+    assertTrue(apiCall('DELETE', "/api/documents/$docA2Id", $finUser['user_id'])['status'] === 403, 'Finance/Payroll Admin blocked from deleting doc (403)');
+    assertTrue(apiCall('DELETE', "/api/documents/$docSaB1Id", $superAdmin['user_id'])['status'] === 204, 'Super Admin allowed org-wide delete (204)');
     assertTrue(apiCall('DELETE', "/api/documents/$docA1Id", $hrAdminA['user_id'])['status'] === 204, 'HR Admin A deletes reportee doc (204)');
+    assertTrue(apiCall('GET', "/api/documents/$docA1Id/download", $hrAdminA['user_id'])['status'] === 404, 'Soft-deleted doc cannot be downloaded (404)');
+    if (file_exists($a2FilePath)) @unlink($a2FilePath);
+    assertTrue(apiCall('GET', "/api/documents/$docA2Id/download", $hrAdminA['user_id'])['status'] === 404, 'Missing file on disk returns 404');
     assertTrue(apiCall('DELETE', "/api/documents/$docOwnId", $hrAdminA['user_id'])['status'] === 204, 'HR Admin A deletes own doc (204)');
 } finally {
     proc_terminate($serverProc);

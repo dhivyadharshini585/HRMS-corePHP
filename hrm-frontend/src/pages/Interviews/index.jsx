@@ -10,7 +10,7 @@ import AlertBanner from '../../components/common/AlertBanner';
 
 const INTERVIEW_TYPES = ['HR', 'Technical', 'Managerial', 'Final'];
 const INTERVIEW_MODES = ['Online', 'In-person', 'Phone'];
-const INTERVIEW_STATUSES = ['Scheduled', 'Completed', 'Cancelled', 'Rescheduled'];
+const INTERVIEW_STATUSES = ['Scheduled', 'Ongoing', 'Completed', 'Cancelled', 'Rescheduled'];
 const RECOMMENDATIONS = ['Strong Hire', 'Hire', 'Hold', 'No Hire'];
 
 const initialFormData = {
@@ -137,6 +137,18 @@ const Interviews = () => {
     if (!interview || !interview.feedback) return false;
     return user?.roles?.some(r => ['Super Admin', 'HR Admin'].includes(r)) ||
            user?.permissions?.includes('recruitment.interview_feedback.delete');
+  };
+
+  const userEmpId = user?.employee?.id ?? user?.employee_id;
+  const isAssignedToMe = (interview) => {
+    if (!interview || !userEmpId) return false;
+    return Number(interview.interviewer_employee_id) === Number(userEmpId);
+  };
+  const canStartInterview = (interview) => {
+    return isAssignedToMe(interview) && ['Scheduled', 'Rescheduled'].includes(interview.status);
+  };
+  const canCompleteInterview = (interview) => {
+    return isAssignedToMe(interview) && interview.status === 'Ongoing';
   };
 
   // Load candidates, job openings, and interviewers for dropdowns
@@ -343,6 +355,22 @@ const Interviews = () => {
     }
   };
 
+  // Assigned Interviewer Status Transition (Scheduled/Rescheduled -> Ongoing -> Completed)
+  const handleStatusTransition = async (interview, targetStatus) => {
+    setError('');
+    setSuccessMessage('');
+    try {
+      await interviewService.updateInterviewStatus(interview.id, targetStatus);
+      setSuccessMessage(`Interview marked as ${targetStatus}.`);
+      if (viewingInterview && viewingInterview.id === interview.id) {
+        setViewingInterview(prev => prev ? { ...prev, status: targetStatus } : prev);
+      }
+      fetchInterviews(pagination.currentPage);
+    } catch (err) {
+      setError(err.response?.data?.message || `Failed to update interview status to ${targetStatus}.`);
+    }
+  };
+
   // Delete Interview
   const handleDelete = async (interview) => {
     if (!window.confirm(`Are you sure you want to delete this interview record for "${interview.candidate?.full_name}"?`)) {
@@ -512,6 +540,8 @@ const Interviews = () => {
     switch (status) {
       case 'Scheduled':
         return 'badge-primary';
+      case 'Ongoing':
+        return 'badge-pending';
       case 'Completed':
         return 'badge-active';
       case 'Rescheduled':
@@ -526,6 +556,7 @@ const Interviews = () => {
   // Stats calculation
   const totalCount = pagination.total;
   const scheduledCount = interviews.filter(i => i.status === 'Scheduled').length;
+  const ongoingCount = interviews.filter(i => i.status === 'Ongoing').length;
   const completedCount = interviews.filter(i => i.status === 'Completed').length;
   const rescheduledCount = interviews.filter(i => i.status === 'Rescheduled').length;
   const cancelledCount = interviews.filter(i => i.status === 'Cancelled').length;
@@ -565,6 +596,10 @@ const Interviews = () => {
         <div className="card" style={{ padding: '1.25rem', borderRadius: '12px', borderLeft: '4px solid #2B5B84' }}>
           <div style={{ fontSize: '0.85rem', color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Page Scheduled</div>
           <div style={{ fontSize: '1.85rem', fontWeight: 700, marginTop: '0.25rem', color: '#2B5B84' }}>{scheduledCount}</div>
+        </div>
+        <div className="card" style={{ padding: '1.25rem', borderRadius: '12px', borderLeft: '4px solid #0284C7' }}>
+          <div style={{ fontSize: '0.85rem', color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Page Ongoing</div>
+          <div style={{ fontSize: '1.85rem', fontWeight: 700, marginTop: '0.25rem', color: '#0284C7' }}>{ongoingCount}</div>
         </div>
         <div className="card" style={{ padding: '1.25rem', borderRadius: '12px', borderLeft: '4px solid #0FA6A6' }}>
           <div style={{ fontSize: '0.85rem', color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Page Completed</div>
@@ -711,7 +746,7 @@ const Interviews = () => {
                 interviews.map((interview) => (
                   <tr key={interview.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
                     <td style={{ padding: '0.75rem 1rem' }}>
-                      <div style={{ fontWeight: 600, color: '#0f172a' }}>{interview.candidate?.full_name}</div>
+                      <div style={{ fontWeight: 600, color: '#0f172a' }}>{interview.candidate?.full_name || `${interview.candidate?.first_name || ''} ${interview.candidate?.last_name || ''}`.trim() || '—'}</div>
                       <div style={{ fontSize: '0.75rem', color: '#64748b' }}>{interview.candidate?.candidate_code}</div>
                     </td>
                     <td style={{ padding: '0.75rem 1rem' }}>
@@ -729,6 +764,15 @@ const Interviews = () => {
                         {interview.interviewer ? `${interview.interviewer.first_name} ${interview.interviewer.last_name}` : '—'}
                       </div>
                       <div style={{ fontSize: '0.75rem', color: '#64748b' }}>{interview.interviewer?.employee_code}</div>
+                      {isAssignedToMe(interview) ? (
+                        <span style={{ display: 'inline-block', marginTop: '0.2rem', fontSize: '0.68rem', fontWeight: 700, padding: '0.1rem 0.45rem', borderRadius: '9999px', background: '#ecfeff', color: '#0e7490', border: '1px solid #a5f3fc' }}>
+                          Assigned to Me
+                        </span>
+                      ) : (
+                        <span style={{ display: 'inline-block', marginTop: '0.2rem', fontSize: '0.68rem', fontWeight: 600, padding: '0.1rem 0.45rem', borderRadius: '9999px', background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1' }}>
+                          Hierarchy View
+                        </span>
+                      )}
                     </td>
                     <td style={{ padding: '0.75rem 1rem', color: '#334155', fontSize: '0.85rem' }}>
                       {interview.scheduled_at ? new Date(interview.scheduled_at).toLocaleString() : '—'}
@@ -804,7 +848,27 @@ const Interviews = () => {
                       )}
                     </td>
                     <td style={{ padding: '0.75rem 1rem', textAlign: 'right' }}>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.4rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.4rem', flexWrap: 'wrap' }}>
+                        {canStartInterview(interview) && (
+                          <button
+                            className="btn btn-primary btn-sm"
+                            onClick={() => handleStatusTransition(interview, 'Ongoing')}
+                            title="Start Interview"
+                            style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', background: '#0284c7', borderColor: '#0284c7' }}
+                          >
+                            Start Interview
+                          </button>
+                        )}
+                        {canCompleteInterview(interview) && (
+                          <button
+                            className="btn btn-primary btn-sm"
+                            onClick={() => handleStatusTransition(interview, 'Completed')}
+                            title="Mark as Completed"
+                            style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', background: '#059669', borderColor: '#059669' }}
+                          >
+                            Mark as Completed
+                          </button>
+                        )}
                         <button
                           className="btn btn-secondary btn-sm"
                           onClick={() => handleOpenDetail(interview)}
@@ -1164,7 +1228,7 @@ const Interviews = () => {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '0.75rem', background: '#f8fafc', padding: '1rem', borderRadius: '6px', marginBottom: '1.25rem' }}>
               <div>
                 <span style={{ fontSize: '0.8rem', color: '#64748b' }}>Candidate:</span>
-                <div style={{ fontWeight: 600 }}>{viewingInterview.candidate?.full_name}</div>
+                <div style={{ fontWeight: 600 }}>{viewingInterview.candidate?.full_name || `${viewingInterview.candidate?.first_name || ''} ${viewingInterview.candidate?.last_name || ''}`.trim() || '—'}</div>
                 <div style={{ fontSize: '0.75rem', color: '#64748b' }}>{viewingInterview.candidate?.candidate_code} • {viewingInterview.candidate?.email}</div>
               </div>
               <div>

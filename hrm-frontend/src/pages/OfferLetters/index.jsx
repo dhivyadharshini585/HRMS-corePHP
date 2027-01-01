@@ -163,7 +163,7 @@ const OfferLetters = () => {
   const fetchDepartments = useCallback(async () => {
     try {
       const res = await departmentService.getDepartments({ per_page: 500 });
-      setDepartments(res?.data?.data || res?.data || []);
+      setDepartments(Array.isArray(res) ? res : (res?.data?.data || res?.data || []));
     } catch { /* silent */ }
   }, []);
 
@@ -229,9 +229,30 @@ const OfferLetters = () => {
         setIsFormModalOpen(false); 
         fetchOfferLetters(pagination.currentPage);
       } else {
-        const res = await offerLetterService.createOfferLetter(formData);
-        setSuccessMessage(`Offer letter '${res.data?.offer_code || ''}' created successfully.`);
-        setIsFormModalOpen(false); 
+        const toNullable = (val) => (val !== undefined && val !== null && String(val).trim() !== '' ? val : null);
+        const payload = {
+          ...formData,
+          department_id: toNullable(formData.department_id),
+          probation_period_months: toNullable(formData.probation_period_months),
+          notice_period_days: toNullable(formData.notice_period_days),
+          expiry_date: toNullable(formData.expiry_date),
+          work_location: toNullable(formData.work_location),
+          benefits: toNullable(formData.benefits),
+          terms_and_conditions: toNullable(formData.terms_and_conditions),
+        };
+        const res = await offerLetterService.createOfferLetter(payload);
+        const createdId = res?.data?.id ?? res?.id;
+        if (!createdId) {
+          setError(res?.message || 'Failed to create offer letter: server did not confirm record creation.');
+          return;
+        }
+        const createdCode = res?.data?.offer_code || res?.offer_code || '';
+        setSuccessMessage(
+          createdCode
+            ? `Offer letter '${createdCode}' created successfully.`
+            : (res?.message || 'Offer letter created successfully.')
+        );
+        setIsFormModalOpen(false);
         // Reset filters and go to first page so the new item is clearly visible
         setSearch('');
         setStatusFilter('');
@@ -442,7 +463,9 @@ const OfferLetters = () => {
                     </td>
                     <td>
                       <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>{candidateName(offer.candidate)}</div>
-                      <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>{offer.candidate?.email || '—'}</div>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                        {offer.candidate?.candidate_code ? `${offer.candidate.candidate_code} • ` : ''}{offer.candidate?.email || '—'}
+                      </div>
                     </td>
                     <td>
                       <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>{offer.designation || '—'}</div>
@@ -542,11 +565,11 @@ const OfferLetters = () => {
                   <div className="filter-group">
                     <label className="filter-label">Candidate *</label>
                     {activeOffer ? (
-                      <input type="text" disabled value={`${candidateName(activeOffer.candidate)} (${activeOffer.candidate?.candidate_code || ''})`} className="form-control" style={{ backgroundColor: 'var(--bg-surface-hover)' }} />
+                      <input type="text" disabled value={`${candidateName(activeOffer.candidate)}${activeOffer.candidate?.candidate_code ? ` (${activeOffer.candidate.candidate_code})` : ''}`} className="form-control" style={{ backgroundColor: 'var(--bg-surface-hover)' }} />
                     ) : (
                       <CustomSelect value={formData.candidate_id} onChange={handleCandidateChange} required className="form-control">
                         <option value="">Select a Hired candidate...</option>
-                        {hiredCandidates.map(c => <option key={c.id} value={c.id}>{c.first_name} {c.last_name} — {c.job_opening?.title || 'N/A'}</option>)}
+                        {hiredCandidates.map(c => <option key={c.id} value={c.id}>{c.first_name} {c.last_name}{c.candidate_code ? ` (${c.candidate_code})` : ''} — {c.job_opening?.title || 'N/A'}</option>)}
                       </CustomSelect>
                     )}
                     {formErrors.candidate_id && <span style={{ color: 'red', fontSize: '0.75rem' }}>{formErrors.candidate_id[0]}</span>}
@@ -669,7 +692,7 @@ const OfferLetters = () => {
                   <div style={{ display: 'grid', gap: '0.75rem' }}>
                     <div>
                       <div className="filter-label">Candidate</div>
-                      <div style={{ fontSize: '0.95rem' }}>{candidateName(activeOffer.candidate)}</div>
+                      <div style={{ fontSize: '0.95rem' }}>{candidateName(activeOffer.candidate)}{activeOffer.candidate?.candidate_code ? ` (${activeOffer.candidate.candidate_code})` : ''}</div>
                     </div>
                     <div>
                       <div className="filter-label">Job Opening</div>

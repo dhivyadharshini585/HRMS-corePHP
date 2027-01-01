@@ -139,6 +139,8 @@ $createdEmpIds = [];
 $createdLogIds = [];
 $createdDeptId = null;
 $createdDesigId = null;
+$createdDashPermId = null;
+$grantedDashPermId = null;
 
 try {
     $suffix = (string)time() . '_' . rand(100, 999);
@@ -201,8 +203,9 @@ try {
     };
 
     $logA1 = $insertLog($hrAdminA['user_id'], $hrAdminA['employee_id'], "s10_a_$suffix", 'Employee', $empA1['employee_id']);
+    $logSaOnA1 = $insertLog($superAdmin['user_id'], $superAdmin['employee_id'], "s10_sa_on_a1_$suffix", 'Employee', $empA1['employee_id']);
     $logB1 = $insertLog($hrAdminB['user_id'], $hrAdminB['employee_id'], "s10_b_$suffix", 'Employee', $empB1['employee_id']);
-    // Sensitive payroll log where actor happens to be HR Admin A, but entity_type is Payroll (must NOT leak via actor-only matching)
+    // Sensitive payroll log where actor happens to be HR Admin A, but entity_type is Payroll (must NOT leak via actor-only match)
     $logPayrollSensitive = $insertLog($hrAdminA['user_id'], $hrAdminA['employee_id'], "s10_pay_$suffix", 'Payroll', 999);
     // Cross-actor Employee log where actor is HR Admin A acting on B1 (target is outside A's hierarchy -> blocked)
     $logCrossTarget = $insertLog($hrAdminA['user_id'], $hrAdminA['employee_id'], "s10_cross_$suffix", 'Employee', $empB1['employee_id']);
@@ -211,10 +214,45 @@ try {
 
     $listA = apiCall('GET', '/api/audit-logs?per_page=100', $hrAdminA['user_id']);
     $idsA = $extractLogIds($listA);
-    assertTrue($listA['status'] === 200 && in_array($logA1, $idsA, true), 'HR Admin A sees own hierarchy audit log', $listA);
+    assertTrue($listA['status'] === 200 && in_array($logA1, $idsA, true) && in_array($logSaOnA1, $idsA, true), 'HR Admin A sees own hierarchy audit logs including Super Admin action on reportee A1', $listA);
     assertTrue(!in_array($logB1, $idsA, true), 'HR Admin A does NOT see HR Admin B audit log');
     assertTrue(!in_array($logPayrollSensitive, $idsA, true), 'HR Admin A does NOT see sensitive Payroll log via actor-only match');
     assertTrue(!in_array($logCrossTarget, $idsA, true), 'HR Admin A does NOT see log targeting Emp B1 via actor-only match');
+
+    $pageA = apiCall('GET', '/api/audit-logs?per_page=1&page=1', $hrAdminA['user_id']);
+    assertTrue(
+        $pageA['status'] === 200
+        && (int)($pageA['body']['total'] ?? -1) === count($idsA)
+        && (int)($pageA['body']['last_page'] ?? -1) === max(1, count($idsA)),
+        'HR Admin A pagination total and last_page match hierarchy-scoped records'
+    );
+
+    // Dashboard audit-log preview isolation for HR Admin A
+    $dashPermId = (int)$db->query("SELECT id FROM permissions WHERE name = 'dashboard.view' LIMIT 1")->fetchColumn();
+    if ($dashPermId <= 0) {
+        $db->prepare("INSERT INTO permissions (name, guard_name, created_at, updated_at) VALUES ('dashboard.view', 'web', NOW(), NOW())")->execute();
+        $dashPermId = (int)$db->lastInsertId();
+        $createdDashPermId = $dashPermId;
+    }
+    if ($dashPermId > 0) {
+        $hasPermStmt = $db->prepare("SELECT 1 FROM role_has_permissions WHERE permission_id = ? AND role_id = ? LIMIT 1");
+        $hasPermStmt->execute([$dashPermId, $roleIds['HR Admin']]);
+        if (!$hasPermStmt->fetchColumn()) {
+            $db->prepare("INSERT INTO role_has_permissions (permission_id, role_id) VALUES (?, ?)")->execute([$dashPermId, $roleIds['HR Admin']]);
+            $grantedDashPermId = $dashPermId;
+        }
+    }
+    $dashA = apiCall('GET', '/api/dashboard/summary', $hrAdminA['user_id']);
+    $dashLogIdsA = array_map(fn($r) => (int)$r['id'], $dashA['body']['audit_logs'] ?? []);
+    assertTrue(
+        $dashA['status'] === 200
+        && in_array($logSaOnA1, $dashLogIdsA, true)
+        && !in_array($logPayrollSensitive, $dashLogIdsA, true)
+        && !in_array($logCrossTarget, $dashLogIdsA, true)
+        && !in_array($logB1, $dashLogIdsA, true),
+        'HR Admin A dashboard audit_logs preview matches hierarchy scope and blocks Payroll/cross-hierarchy leaks',
+        $dashA
+    );
 
     assertTrue(apiCall('GET', '/api/audit-logs?user_id=' . $hrAdminB['user_id'], $hrAdminA['user_id'])['status'] === 403, 'Cross-hierarchy user_id filter returns 403');
     assertTrue(apiCall('GET', "/api/audit-logs/$logB1", $hrAdminA['user_id'])['status'] === 403, 'Cross-hierarchy detail ID returns 403');
@@ -242,6 +280,12 @@ try {
     proc_terminate($serverProc);
     @proc_close($serverProc);
 
+    if ($grantedDashPermId !== null) {
+        $db->prepare("DELETE FROM role_has_permissions WHERE permission_id = ? AND role_id = ?")->execute([$grantedDashPermId, $roleIds['HR Admin']]);
+    }
+    if ($createdDashPermId !== null) {
+        $db->prepare("DELETE FROM permissions WHERE id = ?")->execute([$createdDashPermId]);
+    }
     if (!empty($createdLogIds)) {
         $in = implode(',', array_map('intval', $createdLogIds));
         $db->exec("DELETE FROM audit_logs WHERE id IN ($in)");

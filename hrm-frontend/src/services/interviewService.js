@@ -20,6 +20,11 @@ export const updateInterview = async (id, data) => {
   return response.data;
 };
 
+export const updateInterviewStatus = async (id, status) => {
+  const response = await api.patch(`/interviews/${id}/status`, { status });
+  return response.data;
+};
+
 export const deleteInterview = async (id) => {
   const response = await api.delete(`/interviews/${id}`);
   return response.data;
@@ -30,5 +35,6 @@ export default {
   getInterview,
   createInterview,
   updateInterview,
+  updateInterviewStatus,
   deleteInterview,
 };

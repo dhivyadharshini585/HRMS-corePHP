@@ -422,6 +422,19 @@ Router::post('/api/attendance/check-out', function() {
 
     }
 
+    // Protect against stale multi-day open sessions (> 24 hours) while preserving overnight shifts
+    $checkInTs = strtotime((string)$attendance['check_in']);
+    if ($checkInTs !== false && (time() - $checkInTs) > 86400) {
+        http_response_code(422);
+        echo json_encode([
+            'message' => "Stale attendance session detected (open since {$attendance['attendance_date']}). Please submit an Attendance Correction request instead of punching out.",
+            'code' => 'STALE_ATTENDANCE_SESSION',
+            'attendance_id' => (int)$attendance['id'],
+            'attendance_date' => $attendance['attendance_date'],
+        ]);
+        return;
+    }
+
 
 
     $remarks = !empty($input['remarks']) ? $input['remarks'] : null;
@@ -468,8 +481,6 @@ Router::post('/api/attendance/check-out', function() {
 
     ]);
 
-
-
     if ($update->rowCount() === 0) {
 
         http_response_code(400);
@@ -478,6 +489,19 @@ Router::post('/api/attendance/check-out', function() {
 
         return;
 
+    }
+
+    // Phase C: Calculate and persist overtime_minutes on punch-out
+    if (function_exists('calculateEligibleOvertimeMinutes')) {
+        $attRefresh = $db->prepare("SELECT attendance_date, working_minutes FROM attendances WHERE id = ? LIMIT 1");
+        $attRefresh->execute([$attendance['id']]);
+        $attRow = $attRefresh->fetch(PDO::FETCH_ASSOC);
+        if ($attRow && (int)$attRow['working_minutes'] > 0) {
+            $otSettings = function_exists('getCompanyPayrollSettings') ? getCompanyPayrollSettings($db) : null;
+            $otCalc = calculateEligibleOvertimeMinutes($db, (int)$empId, (string)$attRow['attendance_date'], (int)$attRow['working_minutes'], $otSettings);
+            $db->prepare("UPDATE attendances SET overtime_minutes = ? WHERE id = ?")
+                ->execute([(int)$otCalc['minutes'], $attendance['id']]);
+        }
     }
 
 
@@ -814,9 +838,9 @@ Router::post('/api/shifts', function() {
 
         $stmt = $db->prepare("
 
-            INSERT INTO shifts (name, start_time, end_time, is_active, description, created_at, updated_at)
+            INSERT INTO shifts (name, start_time, end_time, grace_period_minutes, overtime_enabled, overtime_threshold_minutes, is_active, description, created_at, updated_at)
 
-            VALUES (:n, :st, :et, :ia, :d, NOW(), NOW())
+            VALUES (:n, :st, :et, :gp, :oe, :ot, :ia, :d, NOW(), NOW())
 
         ");
 
@@ -828,7 +852,13 @@ Router::post('/api/shifts', function() {
 
             'et' => $input['end_time'],
 
-            'ia' => $input['is_active'] ?? 1,
+            'gp' => max(0, (int)($input['grace_period_minutes'] ?? 15)),
+
+            'oe' => !empty($input['overtime_enabled']) ? 1 : 0,
+
+            'ot' => max(0, (int)($input['overtime_threshold_minutes'] ?? 60)),
+
+            'ia' => isset($input['is_active']) ? (!empty($input['is_active']) ? 1 : 0) : 1,
 
             'd' => $input['description'] ?? ''
 
@@ -877,7 +907,7 @@ Router::put('/api/shifts/{id}', function($id) {
 
             UPDATE shifts
 
-            SET name = :n, start_time = :st, end_time = :et, is_active = :ia, description = :d, updated_at = NOW()
+            SET name = :n, start_time = :st, end_time = :et, grace_period_minutes = :gp, overtime_enabled = :oe, overtime_threshold_minutes = :ot, is_active = :ia, description = :d, updated_at = NOW()
 
             WHERE id = :id
 
@@ -891,7 +921,13 @@ Router::put('/api/shifts/{id}', function($id) {
 
             'et' => $input['end_time'],
 
-            'ia' => $input['is_active'] ?? 1,
+            'gp' => max(0, (int)($input['grace_period_minutes'] ?? 15)),
+
+            'oe' => !empty($input['overtime_enabled']) ? 1 : 0,
+
+            'ot' => max(0, (int)($input['overtime_threshold_minutes'] ?? 60)),
+
+            'ia' => isset($input['is_active']) ? (!empty($input['is_active']) ? 1 : 0) : 1,
 
             'd' => $input['description'] ?? '',
 
@@ -1003,7 +1039,17 @@ Router::post('/api/employees/{id}/assign-shift', function($id) {
 
 
 
-    $shift_id = $input['shift_id'] ?? null;
+    $rawShiftId = $input['shift_id'] ?? null;
+    $shift_id = ($rawShiftId !== null && $rawShiftId !== '') ? (int)$rawShiftId : null;
+    if ($shift_id !== null) {
+        $chkShift = $db->prepare("SELECT id FROM shifts WHERE id = ? LIMIT 1");
+        $chkShift->execute([$shift_id]);
+        if (!$chkShift->fetchColumn()) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Invalid shift_id.']);
+            return;
+        }
+    }
 
     $stmt = $db->prepare("UPDATE employees SET shift_id = :sid WHERE id = :id");
 

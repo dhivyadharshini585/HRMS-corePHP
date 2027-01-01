@@ -29,32 +29,47 @@ class MailService {
 
     /**
      * Sends an email using configured driver (smtp, log, or PHP mail()).
+     * Supports optional attachments: [['filename' => string, 'content' => string, 'content_type' => string]].
      * Never throws; returns ['success' => bool, 'error' => ?string].
      */
-    public static function send(string $to, string $subject, string $htmlBody, string $textBody = ''): array {
+    public static function send(string $to, string $subject, string $htmlBody, string $textBody = '', array $attachments = []): array {
         $to = trim($to);
         if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
             return ['success' => false, 'error' => 'Invalid recipient email address.'];
         }
 
         $cfg = self::loadConfig();
-        $driver = $cfg['driver'];
+        $envDriver = getenv('MAIL_DRIVER');
+        $driver = ($envDriver !== false && trim((string)$envDriver) !== '')
+            ? strtolower(trim((string)$envDriver))
+            : $cfg['driver'];
 
         if ($driver === 'fail') {
-            return ['success' => false, 'error' => 'Simulated mail transport failure (MAIL_DRIVER=fail).'];
+            return ['success' => false, 'uncertain' => false, 'error' => 'Simulated mail transport failure (MAIL_DRIVER=fail).'];
+        }
+
+        if ($driver === 'uncertain') {
+            return ['success' => false, 'uncertain' => true, 'error' => 'Simulated uncertain SMTP outcome after DATA (MAIL_DRIVER=uncertain).'];
         }
 
         if ($driver === 'log') {
+            $delayMs = (int)(getenv('MAIL_TEST_DELAY_MS') ?: 0);
+            if ($delayMs > 0 && $delayMs <= 2000) {
+                usleep($delayMs * 1000);
+            }
             $logDir = __DIR__ . '/../logs';
             if (!is_dir($logDir)) {
                 @mkdir($logDir, 0755, true);
             }
-            // Never store plaintext passwords or sensitive credentials in log files
+            $attNames = array_map(fn(array $a): string => (string)($a['filename'] ?? 'attachment'), $attachments);
+            $attNote = !empty($attNames) ? ' | ATTACHMENTS: ' . implode(', ', $attNames) : '';
+            // Never store plaintext passwords, tokens, or sensitive credentials in log files
             $entry = sprintf(
-                "[%s] TO: %s | SUBJECT: %s | STATUS: delivered (body omitted for credential security)\n",
+                "[%s] TO: %s | SUBJECT: %s%s | STATUS: delivered (body omitted for credential security)\n",
                 date('Y-m-d H:i:s'),
                 $to,
-                $subject
+                $subject,
+                $attNote
             );
             $written = @file_put_contents($logDir . '/mail.log', $entry, FILE_APPEND | LOCK_EX);
             if ($written === false) {
@@ -64,22 +79,121 @@ class MailService {
         }
 
         if ($driver === 'smtp' || ($driver === '' && $cfg['host'] !== '')) {
-            return self::sendSmtp($cfg, $to, $subject, $htmlBody, $textBody);
+            return self::sendSmtp($cfg, $to, $subject, $htmlBody, $textBody, $attachments);
         }
 
         // Default fallback: PHP mail()
-        $headers = [
-            'MIME-Version: 1.0',
-            'Content-Type: text/html; charset=UTF-8',
-            'From: ' . self::formatAddress($cfg['from_address'], $cfg['from_name']),
-        ];
-        $ok = @mail($to, $subject, $htmlBody, implode("\r\n", $headers));
+        if (!empty($attachments)) {
+            $boundary = '=_PEARLO_' . bin2hex(random_bytes(12));
+            $headers = [
+                'MIME-Version: 1.0',
+                'From: ' . self::formatAddress($cfg['from_address'], $cfg['from_name']),
+                'Content-Type: multipart/mixed; boundary="' . $boundary . '"',
+            ];
+            $body = self::buildMultipartBody($boundary, $htmlBody, $attachments);
+        } else {
+            $headers = [
+                'MIME-Version: 1.0',
+                'Content-Type: text/html; charset=UTF-8',
+                'From: ' . self::formatAddress($cfg['from_address'], $cfg['from_name']),
+            ];
+            $body = $htmlBody;
+        }
+        $ok = @mail($to, $subject, $body, implode("\r\n", $headers));
         if (!$ok) {
             $lastErr = error_get_last();
             $msg = $lastErr['message'] ?? 'Mail transport unavailable or SMTP server not configured.';
             return ['success' => false, 'error' => $msg];
         }
         return ['success' => true, 'error' => null];
+    }
+
+    private static function buildMultipartBody(string $boundary, string $htmlBody, array $attachments): string {
+        $parts = [];
+        $parts[] = "--{$boundary}\r\n"
+            . "Content-Type: text/html; charset=UTF-8\r\n"
+            . "Content-Transfer-Encoding: base64\r\n\r\n"
+            . chunk_split(base64_encode($htmlBody));
+
+        foreach ($attachments as $att) {
+            $filename = preg_replace('/[^A-Za-z0-9._-]/', '_', (string)($att['filename'] ?? 'document.pdf'));
+            $ctype = (string)($att['content_type'] ?? 'application/pdf');
+            $content = (string)($att['content'] ?? '');
+            $parts[] = "--{$boundary}\r\n"
+                . "Content-Type: {$ctype}; name=\"{$filename}\"\r\n"
+                . "Content-Disposition: attachment; filename=\"{$filename}\"\r\n"
+                . "Content-Transfer-Encoding: base64\r\n\r\n"
+                . chunk_split(base64_encode($content));
+        }
+        $parts[] = "--{$boundary}--";
+        return implode("\r\n", $parts);
+    }
+
+    public static function sendOfferLetterEmail(
+        string $to,
+        array $offer,
+        string $acceptUrl,
+        string $rejectUrl,
+        string $pdfContent,
+        string $pdfFilename
+    ): array {
+        $candName = trim((string)($offer['candidate_name'] ?? 'Candidate'));
+        $offerCode = (string)($offer['offer_code'] ?? '');
+        $jobTitle = (string)($offer['job_title'] ?? ($offer['designation'] ?? 'Role'));
+        $designation = (string)($offer['designation'] ?? $jobTitle);
+        $currency = (string)($offer['salary_currency'] ?? 'INR');
+        $salaryAmt = isset($offer['salary_amount']) ? number_format((float)$offer['salary_amount'], 2) : '—';
+        $salaryFreq = (string)($offer['salary_frequency'] ?? 'Annual');
+        $joiningDate = (string)($offer['joining_date'] ?? '—');
+        $expiryDate = !empty($offer['expiry_date']) ? (string)$offer['expiry_date'] : '14 days from receipt';
+
+        $safeName = htmlspecialchars($candName, ENT_QUOTES, 'UTF-8');
+        $safeCode = htmlspecialchars($offerCode, ENT_QUOTES, 'UTF-8');
+        $safeJob = htmlspecialchars($jobTitle, ENT_QUOTES, 'UTF-8');
+        $safeDesig = htmlspecialchars($designation, ENT_QUOTES, 'UTF-8');
+        $safeSalary = htmlspecialchars("{$currency} {$salaryAmt} ({$salaryFreq})", ENT_QUOTES, 'UTF-8');
+        $safeJoining = htmlspecialchars($joiningDate, ENT_QUOTES, 'UTF-8');
+        $safeExpiry = htmlspecialchars($expiryDate, ENT_QUOTES, 'UTF-8');
+        $safeAccept = htmlspecialchars($acceptUrl, ENT_QUOTES, 'UTF-8');
+        $safeReject = htmlspecialchars($rejectUrl, ENT_QUOTES, 'UTF-8');
+
+        $subject = "Offer Letter {$offerCode} – {$designation} | PEARLO HRMS";
+        $html = "
+            <div style='font-family: Arial, sans-serif; color: #18324B; max-width: 620px; margin: 0 auto; border: 1px solid #DCE6EC; border-radius: 8px; overflow: hidden;'>
+                <div style='background-color: #12345A; color: #FFFFFF; padding: 20px 24px;'>
+                    <h2 style='margin: 0; font-size: 20px;'>PEARLO HRMS – Offer Letter</h2>
+                </div>
+                <div style='padding: 24px; background-color: #FFFFFF;'>
+                    <p style='margin-top: 0;'>Dear <strong>{$safeName}</strong>,</p>
+                    <p>We are pleased to extend an offer of employment for the position of <strong>{$safeDesig}</strong> ({$safeJob}). Your official Offer Letter PDF is attached to this email.</p>
+                    <table style='width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;'>
+                        <tr><td style='padding: 8px; border: 1px solid #DCE6EC; background: #F8FAFC; font-weight: 600;'>Offer Reference</td><td style='padding: 8px; border: 1px solid #DCE6EC;'>{$safeCode}</td></tr>
+                        <tr><td style='padding: 8px; border: 1px solid #DCE6EC; background: #F8FAFC; font-weight: 600;'>Designation</td><td style='padding: 8px; border: 1px solid #DCE6EC;'>{$safeDesig}</td></tr>
+                        <tr><td style='padding: 8px; border: 1px solid #DCE6EC; background: #F8FAFC; font-weight: 600;'>Compensation</td><td style='padding: 8px; border: 1px solid #DCE6EC;'>{$safeSalary}</td></tr>
+                        <tr><td style='padding: 8px; border: 1px solid #DCE6EC; background: #F8FAFC; font-weight: 600;'>Joining Date</td><td style='padding: 8px; border: 1px solid #DCE6EC;'>{$safeJoining}</td></tr>
+                        <tr><td style='padding: 8px; border: 1px solid #DCE6EC; background: #F8FAFC; font-weight: 600;'>Valid Until</td><td style='padding: 8px; border: 1px solid #DCE6EC;'>{$safeExpiry}</td></tr>
+                    </table>
+                    <p>Please review the attached PDF and select one of the options below. Clicking either button will open a secure confirmation page where you will confirm your choice:</p>
+                    <p style='margin: 24px 0; text-align: center;'>
+                        <a href='{$safeAccept}' style='display: inline-block; background-color: #0FA6A6; color: #FFFFFF; text-decoration: none; padding: 12px 22px; border-radius: 6px; font-weight: 600; margin-right: 12px;'>Accept Offer</a>
+                        <a href='{$safeReject}' style='display: inline-block; background-color: #DC2626; color: #FFFFFF; text-decoration: none; padding: 12px 22px; border-radius: 6px; font-weight: 600;'>Reject Offer</a>
+                    </p>
+                    <p style='font-size: 12px; color: #64748B;'>This link is single-use and will not update your offer status until you explicitly confirm on the response page.</p>
+                </div>
+            </div>
+        ";
+
+        return self::send(
+            $to,
+            $subject,
+            $html,
+            "Offer Letter {$offerCode} for {$designation}. Accept: {$acceptUrl} | Reject: {$rejectUrl}",
+            [[
+                'filename' => $pdfFilename,
+                'content' => $pdfContent,
+                'content_type' => 'application/pdf',
+            ]]
+        );
     }
 
     public static function sendCredentialsEmail(string $to, string $employeeName, string $employeeCode, string $plainPassword): array {
@@ -152,7 +266,7 @@ class MailService {
         return "\"{$cleanName}\" <{$email}>";
     }
 
-    private static function sendSmtp(array $cfg, string $to, string $subject, string $htmlBody, string $textBody): array {
+    private static function sendSmtp(array $cfg, string $to, string $subject, string $htmlBody, string $textBody, array $attachments = []): array {
         $host = $cfg['host'];
         $port = $cfg['port'] ?: 587;
         $encryption = $cfg['encryption'];
@@ -250,21 +364,38 @@ class MailService {
                 return ['success' => false, 'error' => "SMTP DATA failed: {$msg}"];
             }
 
-            $headers = [
-                'From: ' . self::formatAddress($cfg['from_address'], $cfg['from_name']),
-                'To: <' . $to . '>',
-                'Subject: =?UTF-8?B?' . base64_encode($subject) . '?=',
-                'MIME-Version: 1.0',
-                'Content-Type: text/html; charset=UTF-8',
-                'Content-Transfer-Encoding: base64',
-            ];
-            $payload = implode("\r\n", $headers) . "\r\n\r\n" . chunk_split(base64_encode($htmlBody)) . "\r\n.";
+            if (!empty($attachments)) {
+                $boundary = '=_PEARLO_' . bin2hex(random_bytes(12));
+                $headers = [
+                    'From: ' . self::formatAddress($cfg['from_address'], $cfg['from_name']),
+                    'To: <' . $to . '>',
+                    'Subject: =?UTF-8?B?' . base64_encode($subject) . '?=',
+                    'MIME-Version: 1.0',
+                    'Content-Type: multipart/mixed; boundary="' . $boundary . '"',
+                ];
+                $payload = implode("\r\n", $headers) . "\r\n\r\n" . self::buildMultipartBody($boundary, $htmlBody, $attachments) . "\r\n.";
+            } else {
+                $headers = [
+                    'From: ' . self::formatAddress($cfg['from_address'], $cfg['from_name']),
+                    'To: <' . $to . '>',
+                    'Subject: =?UTF-8?B?' . base64_encode($subject) . '?=',
+                    'MIME-Version: 1.0',
+                    'Content-Type: text/html; charset=UTF-8',
+                    'Content-Transfer-Encoding: base64',
+                ];
+                $payload = implode("\r\n", $headers) . "\r\n\r\n" . chunk_split(base64_encode($htmlBody)) . "\r\n.";
+            }
             [$code, $msg] = $cmd($payload);
+            $meta = stream_get_meta_data($socket);
+            $timedOut = !empty($meta['timed_out']);
             $cmd('QUIT');
             fclose($socket);
 
+            if ($timedOut || $code === 0) {
+                return ['success' => false, 'uncertain' => true, 'error' => 'SMTP timeout or connection drop after message DATA; delivery outcome is uncertain.'];
+            }
             if ($code !== 250) {
-                return ['success' => false, 'error' => "SMTP message rejected: {$msg}"];
+                return ['success' => false, 'uncertain' => false, 'error' => "SMTP message rejected: {$msg}"];
             }
             return ['success' => true, 'error' => null];
         } catch (Throwable $e) {

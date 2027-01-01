@@ -332,7 +332,9 @@ const Candidates = () => {
         remarks: statusRemarks.trim() || undefined,
       });
 
-      const updated = res.data;
+      const updated = res?.data?.id
+        ? res.data
+        : { ...statusCandidate, status: newStatus };
       setStatusModalSuccess(res.message || `Status updated to ${newStatus} successfully.`);
       setSuccessMessage(`Candidate status updated to ${newStatus} successfully.`);
       setCandidates(prev => prev.map(c => c.id === updated.id ? updated : c));

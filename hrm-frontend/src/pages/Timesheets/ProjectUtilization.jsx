@@ -1,18 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { timesheetService } from '../../services/timesheetService';
 import { IconLayers } from '../../components/common/Icons';
 
-export default function ProjectUtilization() {
+export default function ProjectUtilization({ refreshKey = 0, viewScope = 'team', showPersonalSwitch = false }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    fetchUtilization();
-  }, []);
-
-  const fetchUtilization = async () => {
+  const fetchUtilization = useCallback(async () => {
     try {
-      const response = await timesheetService.getUtilization(); 
+      const params = showPersonalSwitch && viewScope === 'mine' ? { scope: 'mine' } : {};
+      const response = await timesheetService.getUtilization(params); 
       // Assuming response contains { billable: X, non_billable: Y, projects: [{ name, hours, percentage_of_max }] }
       setData(response);
     } catch (err) {
@@ -22,7 +19,11 @@ export default function ProjectUtilization() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [showPersonalSwitch, viewScope]);
+
+  useEffect(() => {
+    fetchUtilization();
+  }, [fetchUtilization, refreshKey]);
 
   if (loading) {
     return (

@@ -40,6 +40,11 @@ const Shifts = () => {
     end_date: '',
   });
 
+  // Shift Assignment State
+  const [assignEmployeeId, setAssignEmployeeId] = useState('');
+  const [assignShiftId, setAssignShiftId] = useState('');
+  const [assigningShift, setAssigningShift] = useState(false);
+
   const canManage = user?.roles?.some(r => ['Super Admin', 'HR Admin', 'HR Executive'].includes(r));
 
   const fetchShifts = useCallback(async () => {
@@ -64,13 +69,35 @@ const Shifts = () => {
       const data = await getEmployees({ per_page: 100 });
       const list = data.data || data || [];
       setEmployees(list);
-      if (list.length > 0 && !selectedEmployeeId) {
-        setSelectedEmployeeId(list[0].id);
+      if (list.length > 0) {
+        setSelectedEmployeeId((prev) => prev || list[0].id);
+        setAssignEmployeeId((prev) => prev || list[0].id);
       }
     } catch (err) {
-      console.error('Failed to load employees for rotation', err);
+      console.error('Failed to load employees for shifts', err);
+      setError(err.response?.data?.message || 'Failed to load employees.');
     }
-  }, [selectedEmployeeId]);
+  }, []);
+
+  const handleAssignShift = async (e) => {
+    e.preventDefault();
+    if (!assignEmployeeId) {
+      setError('Please select an employee.');
+      return;
+    }
+    setAssigningShift(true);
+    setError('');
+    setSuccessMessage('');
+    try {
+      await shiftService.assignToEmployee(assignEmployeeId, assignShiftId ? Number(assignShiftId) : null);
+      setSuccessMessage('Shift assigned successfully.');
+      await Promise.all([fetchEmployees(), fetchShifts()]);
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to assign shift.');
+    } finally {
+      setAssigningShift(false);
+    }
+  };
 
   const fetchRotations = useCallback(async (empId) => {
     if (!empId) return;
@@ -265,20 +292,36 @@ const Shifts = () => {
           Shift Templates
         </button>
         {canManage && (
-          <button
-            onClick={() => setActiveTab('rotations')}
-            style={{
-              padding: '0.5rem 1rem',
-              border: 'none',
-              background: 'none',
-              borderBottom: activeTab === 'rotations' ? '2px solid var(--primary-color)' : '2px solid transparent',
-              color: activeTab === 'rotations' ? 'var(--primary-color)' : 'var(--text-secondary)',
-              fontWeight: activeTab === 'rotations' ? 600 : 400,
-              cursor: 'pointer',
-            }}
-          >
-            Shift Rotations
-          </button>
+          <>
+            <button
+              onClick={() => setActiveTab('assignments')}
+              style={{
+                padding: '0.5rem 1rem',
+                border: 'none',
+                background: 'none',
+                borderBottom: activeTab === 'assignments' ? '2px solid var(--primary-color)' : '2px solid transparent',
+                color: activeTab === 'assignments' ? 'var(--primary-color)' : 'var(--text-secondary)',
+                fontWeight: activeTab === 'assignments' ? 600 : 400,
+                cursor: 'pointer',
+              }}
+            >
+              Shift Assignments
+            </button>
+            <button
+              onClick={() => setActiveTab('rotations')}
+              style={{
+                padding: '0.5rem 1rem',
+                border: 'none',
+                background: 'none',
+                borderBottom: activeTab === 'rotations' ? '2px solid var(--primary-color)' : '2px solid transparent',
+                color: activeTab === 'rotations' ? 'var(--primary-color)' : 'var(--text-secondary)',
+                fontWeight: activeTab === 'rotations' ? 600 : 400,
+                cursor: 'pointer',
+              }}
+            >
+              Shift Rotations
+            </button>
+          </>
         )}
       </div>
 
@@ -393,26 +436,154 @@ const Shifts = () => {
         </div>
       )}
 
-      {/* Tab 2: Rotations Table */}
+      {/* Tab 2: Shift Assignments */}
+      {activeTab === 'assignments' && canManage && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {employees.length === 0 ? (
+            <div className="detail-card" style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-secondary)' }}>
+              <p style={{ fontSize: '1rem', fontWeight: 500 }}>No eligible employees found in your reporting hierarchy.</p>
+              <p style={{ fontSize: '0.85rem', marginTop: '0.25rem' }}>Only employees within your authorized scope can be assigned shifts.</p>
+            </div>
+          ) : (
+            <>
+              <form onSubmit={handleAssignShift} className="detail-card" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: '1rem', padding: '1rem' }}>
+                <div style={{ flex: '1 1 240px' }}>
+                  <label style={{ display: 'block', fontWeight: 500, fontSize: '0.875rem', marginBottom: '0.25rem' }}>
+                    Employee *
+                  </label>
+                  <CustomSelect
+                    searchable
+                    searchPlaceholder="Search employee by code or name..."
+                    noMatchesText="No matching employees found"
+                    value={assignEmployeeId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAssignEmployeeId(val);
+                      const empObj = employees.find((item) => String(item.id) === String(val));
+                      setAssignShiftId(empObj?.shift_id ? String(empObj.shift_id) : '');
+                    }}
+                    style={{ padding: '0.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-color)', width: '100%' }}
+                  >
+                    {employees.map(emp => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.employee_code} — {emp.first_name} {emp.last_name}
+                      </option>
+                    ))}
+                  </CustomSelect>
+                </div>
+                <div style={{ flex: '1 1 220px' }}>
+                  <label style={{ display: 'block', fontWeight: 500, fontSize: '0.875rem', marginBottom: '0.25rem' }}>
+                    Assigned Shift
+                  </label>
+                  <CustomSelect
+                    value={assignShiftId}
+                    onChange={(e) => setAssignShiftId(e.target.value)}
+                    style={{ padding: '0.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-color)', width: '100%' }}
+                  >
+                    <option value="">-- No Shift Assigned --</option>
+                    {shifts.filter((s) => s.is_active).map(s => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.start_time?.substring(0, 5)} - {s.end_time?.substring(0, 5)})
+                      </option>
+                    ))}
+                  </CustomSelect>
+                </div>
+                <button type="submit" className="btn-primary" disabled={assigningShift}>
+                  {assigningShift ? 'Assigning...' : 'Assign Shift'}
+                </button>
+              </form>
+
+              <div className="detail-card" style={{ padding: 0 }}>
+                <div style={{ overflowX: 'auto' }}>
+                  <table className="data-table" style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                    <thead>
+                      <tr style={{ borderBottom: '2px solid var(--border-color)', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
+                        <th style={{ padding: '0.75rem 1rem' }}>Employee</th>
+                        <th style={{ padding: '0.75rem 1rem' }}>Department</th>
+                        <th style={{ padding: '0.75rem 1rem' }}>Current Shift</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {employees.map((emp) => (
+                        <tr key={emp.id} style={{ borderBottom: '1px solid var(--border-color)' }}>
+                          <td style={{ padding: '0.75rem 1rem', fontWeight: 500 }}>
+                            {emp.employee_code} — {emp.first_name} {emp.last_name}
+                          </td>
+                          <td style={{ padding: '0.75rem 1rem', color: 'var(--text-secondary)' }}>
+                            {emp.department?.name || '—'}
+                          </td>
+                          <td style={{ padding: '0.75rem 1rem' }}>
+                            {emp.shift ? (
+                              <span className="badge active">
+                                {emp.shift.name} ({emp.shift.start_time?.substring(0, 5)} - {emp.shift.end_time?.substring(0, 5)})
+                              </span>
+                            ) : (
+                              <span className="badge" style={{ backgroundColor: 'var(--bg-muted)', color: 'var(--text-secondary)' }}>
+                                Unassigned
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Tab 3: Rotations Table */}
       {activeTab === 'rotations' && canManage && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-          {/* Employee Selector */}
-          <div className="detail-card" style={{ display: 'flex', alignItems: 'center', gap: '1rem', padding: '1rem' }}>
-            <label style={{ fontWeight: 500, fontSize: '0.875rem', whiteSpace: 'nowrap' }}>
-              Select Employee:
-            </label>
-            <CustomSelect
-              value={selectedEmployeeId}
-              onChange={(e) => setSelectedEmployeeId(e.target.value)}
-              style={{ padding: '0.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-color)', minWidth: '250px' }}
-            >
-              {employees.map(emp => (
-                <option key={emp.id} value={emp.id}>
-                  {emp.employee_code} — {emp.first_name} {emp.last_name}
-                </option>
-              ))}
-            </CustomSelect>
-          </div>
+          {employees.length === 0 ? (
+            <div className="detail-card" style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-secondary)' }}>
+              <p style={{ fontSize: '1rem', fontWeight: 500 }}>No eligible employees found in your reporting hierarchy.</p>
+              <p style={{ fontSize: '0.85rem', marginTop: '0.25rem' }}>Only employees within your authorized scope appear in the rotation selector.</p>
+            </div>
+          ) : (
+            <>
+              {/* Employee Selector & Current Shift Summary */}
+              <div className="detail-card" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', padding: '1rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+                  <label style={{ fontWeight: 500, fontSize: '0.875rem', whiteSpace: 'nowrap' }}>
+                    Select Employee:
+                  </label>
+                  <CustomSelect
+                    searchable
+                    searchPlaceholder="Search employee by code or name..."
+                    noMatchesText="No matching employees found"
+                    value={selectedEmployeeId}
+                    onChange={(e) => setSelectedEmployeeId(e.target.value)}
+                    style={{ padding: '0.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-color)', minWidth: '250px' }}
+                  >
+                    {employees.map(emp => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.employee_code} — {emp.first_name} {emp.last_name}
+                      </option>
+                    ))}
+                  </CustomSelect>
+                </div>
+                {(() => {
+                  const selectedEmp = employees.find((e) => String(e.id) === String(selectedEmployeeId));
+                  if (!selectedEmp) return null;
+                  return (
+                    <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                      Current Assigned Shift:{' '}
+                      {selectedEmp.shift ? (
+                        <span className="badge active">
+                          {selectedEmp.shift.name} ({selectedEmp.shift.start_time?.substring(0, 5)} - {selectedEmp.shift.end_time?.substring(0, 5)})
+                        </span>
+                      ) : (
+                        <span className="badge" style={{ backgroundColor: 'var(--bg-muted)', color: 'var(--text-secondary)' }}>
+                          Unassigned
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
 
           {/* Rotations List */}
           <div className="detail-card" style={{ padding: 0 }}>
@@ -441,7 +612,7 @@ const Shifts = () => {
                     {rotations.map((rot) => (
                       <tr key={rot.id} style={{ borderBottom: '1px solid var(--border-color)' }}>
                         <td style={{ padding: '0.75rem 1rem', fontWeight: 500 }}>
-                          {rot.shift?.name || 'Unknown Shift'} ({rot.shift?.start_time?.substring(0, 5)} - {rot.shift?.end_time?.substring(0, 5)})
+                          {(rot.shift?.name || rot.shift_name || 'Unknown Shift')} ({(rot.shift?.start_time || rot.start_time || '').substring(0, 5)} - {(rot.shift?.end_time || rot.end_time || '').substring(0, 5)})
                         </td>
                         <td style={{ padding: '0.75rem 1rem' }}>{rot.start_date}</td>
                         <td style={{ padding: '0.75rem 1rem' }}>{rot.end_date}</td>
@@ -464,6 +635,8 @@ const Shifts = () => {
               </div>
             )}
           </div>
+            </>
+          )}
         </div>
       )}
 
@@ -649,6 +822,9 @@ const Shifts = () => {
                 </label>
                 <CustomSelect
                   required
+                  searchable
+                  searchPlaceholder="Search employee by code or name..."
+                  noMatchesText="No matching employees found"
                   value={rotationFormData.employee_id}
                   onChange={(e) => setRotationFormData({ ...rotationFormData, employee_id: e.target.value })}
                   style={{ width: '100%', padding: '0.5rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-color)' }}

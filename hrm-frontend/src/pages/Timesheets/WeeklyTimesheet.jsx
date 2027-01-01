@@ -4,7 +4,7 @@ import { useAuthContext } from '../../context/AuthContext';
 import { useNotification } from '../../hooks/useNotification';
 import CustomSelect from '../../components/common/CustomSelect';
 
-export default function WeeklyTimesheet() {
+export default function WeeklyTimesheet({ onSubmitted }) {
   const { user } = useAuthContext();
   const notify = useNotification();
   const [projects, setProjects] = useState([]);
@@ -89,6 +89,9 @@ export default function WeeklyTimesheet() {
       await timesheetService.createTimesheet(payload);
       notify.success('Timesheets submitted successfully!');
       generateWeekDates(); // reset
+      if (onSubmitted) {
+        onSubmitted();
+      }
     } catch (err) {
       console.error(err);
       notify.error(err.response?.data?.message || 'Failed to submit timesheets');

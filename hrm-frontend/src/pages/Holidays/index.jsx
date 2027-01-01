@@ -7,6 +7,11 @@ import AlertBanner from '../../components/common/AlertBanner';
 const Holidays = () => {
   const { user } = useAuthContext();
   const [holidays, setHolidays] = useState([]);
+  const [selectedYear, setSelectedYear] = useState('all');
+  const [availableYears, setAvailableYears] = useState(() => {
+    const currentYear = new Date().getFullYear();
+    return [currentYear - 1, currentYear, currentYear + 1];
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
@@ -24,12 +29,23 @@ const Holidays = () => {
 
   const canManage = user?.roles?.some(r => ['Super Admin', 'HR Admin', 'HR Executive'].includes(r));
 
-  const fetchHolidays = useCallback(async () => {
+  const fetchHolidays = useCallback(async (yearFilter = selectedYear) => {
     setLoading(true);
     setError('');
     try {
-      const data = await holidayService.getHolidays();
-      setHolidays(data.data || []);
+      const params = yearFilter && yearFilter !== 'all' ? { year: yearFilter } : {};
+      const data = await holidayService.getHolidays(params);
+      const list = data.data || [];
+      setHolidays(list);
+      if (yearFilter === 'all' || !yearFilter) {
+        const currentYear = new Date().getFullYear();
+        const yearSet = new Set([currentYear - 1, currentYear, currentYear + 1]);
+        list.forEach((h) => {
+          const y = Number(String(h?.holiday_date || '').slice(0, 4));
+          if (y >= 1900 && y <= 2100) yearSet.add(y);
+        });
+        setAvailableYears(Array.from(yearSet).sort((a, b) => a - b));
+      }
     } catch (err) {
       if (err.response?.status === 403) {
         setError('Unauthorized action. You do not have permission to view Holidays.');
@@ -39,11 +55,11 @@ const Holidays = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [selectedYear]);
 
   useEffect(() => {
-    fetchHolidays();
-  }, [fetchHolidays]);
+    fetchHolidays(selectedYear);
+  }, [fetchHolidays, selectedYear]);
 
   const handleOpenModal = (holiday = null) => {
     setEditingHoliday(holiday);
@@ -73,15 +89,22 @@ const Holidays = () => {
     setSuccessMessage('');
 
     try {
+      const savedYear = formData.holiday_date ? String(formData.holiday_date).slice(0, 4) : '';
       if (editingHoliday) {
         await holidayService.updateHoliday(editingHoliday.id, formData);
         setSuccessMessage('Holiday updated successfully.');
       } else {
         await holidayService.createHoliday(formData);
+        if (selectedYear !== 'all' && savedYear && savedYear !== String(selectedYear)) {
+          setSuccessMessage(`Holiday created successfully. Switched view to All Years to display the ${savedYear} holiday.`);
+          setIsModalOpen(false);
+          setSelectedYear('all');
+          return;
+        }
         setSuccessMessage('Holiday created successfully.');
       }
       setIsModalOpen(false);
-      fetchHolidays();
+      fetchHolidays(selectedYear);
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to save holiday.');
     }
@@ -143,11 +166,27 @@ const Holidays = () => {
             Company official holidays, national observances, and regional holidays.
           </p>
         </div>
-        {canManage && (
-          <button className="btn-primary" onClick={() => handleOpenModal()}>
-            + Add New Holiday
-          </button>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <div style={{ minWidth: '150px' }}>
+            <CustomSelect
+              className="filter-select"
+              value={selectedYear}
+              onChange={(e) => setSelectedYear(e.target.value)}
+            >
+              <option value="all">All Years</option>
+              {availableYears.map((yr) => (
+                <option key={yr} value={String(yr)}>
+                  {yr}
+                </option>
+              ))}
+            </CustomSelect>
+          </div>
+          {canManage && (
+            <button className="btn-primary" onClick={() => handleOpenModal()}>
+              + Add New Holiday
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Messages */}

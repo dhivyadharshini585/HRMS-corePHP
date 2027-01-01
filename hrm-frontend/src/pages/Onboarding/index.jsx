@@ -82,9 +82,9 @@ const OnboardingList = () => {
     setStartModalError('');
     setLoadingOffers(true);
     try {
-      const res = await getOfferLetters({ status: 'Accepted' });
+      const res = await getOfferLetters({ offer_status: 'Accepted' });
       const offers = res?.data?.data || res?.data || [];
-      setAcceptedOffers(Array.isArray(offers) ? offers : []);
+      setAcceptedOffers(Array.isArray(offers) ? offers.filter((o) => o.offer_status === 'Accepted') : []);
     } catch (err) {
       setStartModalError(err?.response?.data?.message || 'Failed to load accepted offer letters.');
     } finally {
@@ -258,8 +258,10 @@ const OnboardingList = () => {
                 {onboardings.map((record) => (
                   <tr key={record.id}>
                     <td>
-                      <div className="font-medium">{record.candidate?.full_name}</div>
-                      <div className="text-sm text-gray-500">{record.candidate?.email}</div>
+                      <div className="font-medium">{record.candidate?.full_name || `${record.first_name || ''} ${record.last_name || ''}`.trim()}</div>
+                      <div className="text-sm text-gray-500">
+                        {(record.candidate?.candidate_code || record.candidate_code) ? `${record.candidate?.candidate_code || record.candidate_code} • ` : ''}{record.candidate?.email || record.email}
+                      </div>
                     </td>
                     <td>
                       <div className="font-medium">{record.offer_letter?.offer_code}</div>

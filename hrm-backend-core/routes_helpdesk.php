@@ -32,6 +32,16 @@ if (!function_exists('resolveHelpdeskAccessScope')) {
             return ['type' => 'hr_admin', 'caller_user_id' => $userId, 'caller_emp_id' => $hrEmpId, 'allowed_emp_ids' => $allowedIds];
         }
 
+        if (in_array('HR Executive', $roles, true)) {
+            $hrExecScope = function_exists('resolveHrExecutiveHierarchyScope')
+                ? resolveHrExecutiveHierarchyScope($db, $user)
+                : ['caller_emp_id' => 0, 'team_ids' => []];
+            $hrExecEmpId = (int)($hrExecScope['caller_emp_id'] ?? 0);
+            $teamIds = array_values(array_map('intval', $hrExecScope['team_ids'] ?? []));
+            $allowedIds = $hrExecEmpId > 0 ? array_values(array_unique(array_merge([$hrExecEmpId], $teamIds))) : [];
+            return ['type' => 'hr_executive', 'caller_user_id' => $userId, 'caller_emp_id' => $hrExecEmpId, 'allowed_emp_ids' => $allowedIds];
+        }
+
         if (in_array('Manager', $roles, true)) {
             $mgrScope = function_exists('resolveManagerHierarchyScope')
                 ? resolveManagerHierarchyScope($db, $user)
@@ -63,7 +73,7 @@ if (!function_exists('buildHelpdeskScopeWhere')) {
         if ($scope['type'] === 'all') {
             return ['1=1', []];
         }
-        if ($scope['type'] === 'hr_admin') {
+        if ($scope['type'] === 'hr_admin' || $scope['type'] === 'hr_executive') {
             if (empty($scope['allowed_emp_ids'])) {
                 return ['1=0', []];
             }
@@ -146,6 +156,91 @@ Router::get('/api/support-tickets', function() {
     ]);
 });
 
+if (!function_exists('notifyHelpdeskUpwardReportingChain')) {
+    /**
+     * Walks employees.manager_id upward from $submitterEmpId and notifies every
+     * eligible active, linked manager in the chain without broadcasting or looping.
+     */
+    function notifyHelpdeskUpwardReportingChain(
+        PDO $db,
+        int $submitterEmpId,
+        int $submitterUserId,
+        int $ticketId,
+        string $ticketNumber,
+        string $problem,
+        int $maxDepth = 20
+    ): void {
+        if ($submitterEmpId <= 0 || $ticketId <= 0 || !function_exists('createUserNotification')) {
+            return;
+        }
+
+        try {
+            $empStmt = $db->prepare("
+                SELECT id, user_id, first_name, last_name, manager_id, employment_status, deleted_at
+                FROM employees
+                WHERE id = ?
+                LIMIT 1
+            ");
+            $empStmt->execute([$submitterEmpId]);
+            $submitter = $empStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$submitter || !empty($submitter['deleted_at'])) {
+                return;
+            }
+
+            $submitterName = trim(($submitter['first_name'] ?? '') . ' ' . ($submitter['last_name'] ?? '')) ?: 'An employee';
+            $cleanProblem = trim(preg_replace('/\s+/', ' ', $problem));
+            if (strlen($cleanProblem) > 80) {
+                $cleanProblem = substr($cleanProblem, 0, 77) . '...';
+            }
+
+            $visited = [$submitterEmpId => true];
+            $notifiedUserIds = [];
+            if ($submitterUserId > 0) {
+                $notifiedUserIds[$submitterUserId] = true;
+            }
+            if (!empty($submitter['user_id'])) {
+                $notifiedUserIds[(int)$submitter['user_id']] = true;
+            }
+
+            $currMgrId = !empty($submitter['manager_id']) ? (int)$submitter['manager_id'] : 0;
+            for ($depth = 0; $depth < $maxDepth && $currMgrId > 0; $depth++) {
+                if (isset($visited[$currMgrId])) {
+                    break;
+                }
+                $visited[$currMgrId] = true;
+
+                $empStmt->execute([$currMgrId]);
+                $mgr = $empStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$mgr || !empty($mgr['deleted_at'])) {
+                    break;
+                }
+
+                $mgrUserId = !empty($mgr['user_id']) ? (int)$mgr['user_id'] : 0;
+                $mgrStatus = (string)($mgr['employment_status'] ?? 'Active');
+                if ($mgrUserId > 0 && $mgrStatus === 'Active' && !isset($notifiedUserIds[$mgrUserId])) {
+                    $notifiedUserIds[$mgrUserId] = true;
+                    createUserNotification(
+                        $db,
+                        $mgrUserId,
+                        'helpdesk_ticket_submitted',
+                        'New Helpdesk Ticket',
+                        "{$submitterName} submitted ticket {$ticketNumber}: {$cleanProblem}",
+                        '/helpdesk',
+                        [
+                            'ticket_id'     => $ticketId,
+                            'ticket_number' => $ticketNumber,
+                        ]
+                    );
+                }
+
+                $currMgrId = !empty($mgr['manager_id']) ? (int)$mgr['manager_id'] : 0;
+            }
+        } catch (\Throwable $e) {
+            error_log('[Helpdesk] Failed upward notification for ticket ' . $ticketId . ': ' . $e->getMessage());
+        }
+    }
+}
+
 Router::post('/api/support-tickets', function() {
     $user = Auth::user();
     $db = Database::getConnection();
@@ -208,6 +303,14 @@ Router::post('/api/support-tickets', function() {
         
         $id = $db->lastInsertId();
         $newRecord = $db->query("SELECT * FROM support_tickets WHERE id = $id")->fetch(PDO::FETCH_ASSOC);
+        notifyHelpdeskUpwardReportingChain(
+            $db,
+            (int)$employee_id,
+            (int)($scope['caller_user_id'] ?? 0),
+            (int)$id,
+            (string)$ticket_number,
+            (string)$data['problem']
+        );
         echo json_encode($newRecord);
     } catch (PDOException $e) {
         http_response_code(500);
@@ -226,6 +329,26 @@ Router::patch('/api/support-tickets/{id}/status', function($id) {
         http_response_code(422);
         echo json_encode(['message' => 'Validation error', 'errors' => ['status' => ['Status is required']]]);
         return;
+    }
+
+    $allowedStatuses = ['Open', 'Assigned', 'In Progress', 'Waiting', 'Resolved', 'Closed'];
+    if (!in_array($data['status'], $allowedStatuses, true)) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Validation error', 'errors' => ['status' => ['Invalid ticket status value']]]);
+        return;
+    }
+
+    if ($scope['type'] === 'self') {
+        $roles = $user['roles'] ?? [];
+        if (!empty($user['role']) && !in_array($user['role'], $roles, true)) {
+            $roles[] = $user['role'];
+        }
+        $isFinanceOnly = !empty(array_intersect($roles, ['Finance/Payroll Admin', 'Payroll Admin']));
+        if ($isFinanceOnly) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: You do not have permission to update ticket status.']);
+            return;
+        }
     }
 
     $tStmt = $db->prepare("
@@ -256,6 +379,15 @@ Router::patch('/api/support-tickets/{id}/status', function($id) {
             echo json_encode(['message' => 'Unauthorized: Ticket is outside your reporting hierarchy.']);
             return;
         }
+    } elseif ($scope['type'] === 'hr_executive') {
+        $auth = function_exists('authorizeHrExecutiveTargetEmployee')
+            ? authorizeHrExecutiveTargetEmployee($db, $user, $ticketEmpId, true)
+            : ['ok' => ($callerEmpId > 0 && in_array($ticketEmpId, $scope['allowed_emp_ids'], true))];
+        if (empty($auth['ok']) && !$isAssignee) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Ticket is outside your reporting hierarchy.']);
+            return;
+        }
     } elseif ($scope['type'] === 'manager') {
         $isTeam = $callerEmpId > 0 && in_array($ticketEmpId, $scope['allowed_emp_ids'], true);
         if (!$isTeam && !$isAssignee) {
@@ -263,19 +395,208 @@ Router::patch('/api/support-tickets/{id}/status', function($id) {
             echo json_encode(['message' => 'Unauthorized: You do not have permission to update this ticket.']);
             return;
         }
-    } elseif ($scope['type'] !== 'all') {
-        $isOwner = ($callerEmpId > 0 && $ticketEmpId === $callerEmpId);
-        if (!$isOwner && !$isAssignee) {
+    } elseif ($scope['type'] === 'self') {
+        if (!$isAssignee) {
             http_response_code(403);
-            echo json_encode(['message' => 'Unauthorized: You can only update your own or assigned tickets.']);
+            echo json_encode(['message' => 'Unauthorized: Only the assigned handler can update this ticket status.']);
+            return;
+        }
+        if (!in_array($data['status'], ['In Progress', 'Resolved'], true)) {
+            http_response_code(422);
+            echo json_encode(['message' => 'Assigned employees can only update ticket status to In Progress or Resolved.']);
             return;
         }
     }
-    
+
+    $oldStatus = (string)($ticket['status'] ?? '');
+    $newStatus = (string)$data['status'];
+
     $stmt = $db->prepare("UPDATE support_tickets SET status = ?, updated_at = NOW() WHERE id = ?");
-    $stmt->execute([$data['status'], $id]);
+    $stmt->execute([$newStatus, $id]);
+
+    if ($oldStatus !== $newStatus && function_exists('createUserNotification')) {
+        try {
+            $notifiedUsers = [];
+            if ($callerUserId > 0) {
+                $notifiedUsers[$callerUserId] = true;
+            }
+            $title = $newStatus === 'Resolved'
+                ? 'Helpdesk Ticket Resolved'
+                : ($newStatus === 'Closed' ? 'Helpdesk Ticket Closed' : 'Helpdesk Ticket Status Updated');
+            $msg = "Ticket {$ticket['ticket_number']} status changed to {$newStatus}.";
+            $extra = [
+                'ticket_id'     => (int)$id,
+                'ticket_number' => $ticket['ticket_number'],
+                'status'        => $newStatus,
+            ];
+
+            if ($ticketEmpId > 0 && function_exists('getNotificationEmployeeUserInfo')) {
+                $creatorInfo = getNotificationEmployeeUserInfo($db, $ticketEmpId);
+                $creatorUid = !empty($creatorInfo['user_id']) ? (int)$creatorInfo['user_id'] : 0;
+                if ($creatorUid > 0 && !isset($notifiedUsers[$creatorUid])) {
+                    $notifiedUsers[$creatorUid] = true;
+                    createUserNotification($db, $creatorUid, 'helpdesk_ticket_status_updated', $title, $msg, '/helpdesk', $extra);
+                }
+            }
+            if ($ticketAsgId > 0 && !isset($notifiedUsers[$ticketAsgId])) {
+                $notifiedUsers[$ticketAsgId] = true;
+                createUserNotification($db, $ticketAsgId, 'helpdesk_ticket_status_updated', $title, $msg, '/helpdesk', $extra);
+            }
+        } catch (\Throwable $e) {
+            error_log('[Helpdesk] Failed status notification for ticket ' . $id . ': ' . $e->getMessage());
+        }
+    }
     
     echo json_encode(['message' => 'Ticket status updated successfully']);
+});
+
+Router::patch('/api/support-tickets/{id}/assign', function($id) {
+    $user = Auth::user();
+    $db = Database::getConnection();
+    $scope = resolveHelpdeskAccessScope($db, $user);
+    global $input;
+    $data = $input ?: [];
+
+    if (!in_array($scope['type'], ['all', 'hr_admin', 'hr_executive', 'manager'], true)) {
+        http_response_code(403);
+        echo json_encode(['message' => 'Unauthorized: You do not have permission to assign support tickets.']);
+        return;
+    }
+
+    if (empty($data['employee_id']) || !is_numeric($data['employee_id']) || (int)$data['employee_id'] <= 0) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Validation error', 'errors' => ['employee_id' => ['Valid employee_id is required']]]);
+        return;
+    }
+    $targetEmpId = (int)$data['employee_id'];
+
+    $tStmt = $db->prepare("SELECT * FROM support_tickets WHERE id = ? LIMIT 1");
+    $tStmt->execute([$id]);
+    $ticket = $tStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$ticket) {
+        http_response_code(404);
+        echo json_encode(['message' => 'Ticket not found']);
+        return;
+    }
+
+    $ticketEmpId = (int)($ticket['employee_id'] ?? 0);
+    if ($scope['type'] === 'hr_admin') {
+        $authT = authorizeHrAdminTargetEmployee($db, $user, $ticketEmpId, true);
+        if (empty($authT['ok'])) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Ticket is outside your reporting hierarchy.']);
+            return;
+        }
+    } elseif ($scope['type'] === 'hr_executive') {
+        $authT = function_exists('authorizeHrExecutiveTargetEmployee')
+            ? authorizeHrExecutiveTargetEmployee($db, $user, $ticketEmpId, true)
+            : ['ok' => in_array($ticketEmpId, $scope['allowed_emp_ids'], true)];
+        if (empty($authT['ok'])) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Ticket is outside your reporting hierarchy.']);
+            return;
+        }
+    } elseif ($scope['type'] === 'manager') {
+        if ((int)$scope['caller_emp_id'] <= 0 || !in_array($ticketEmpId, $scope['allowed_emp_ids'], true)) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Ticket is outside your reporting hierarchy.']);
+            return;
+        }
+    }
+
+    $empStmt = $db->prepare("
+        SELECT id, user_id, first_name, last_name, employment_status, deleted_at
+        FROM employees
+        WHERE id = ?
+        LIMIT 1
+    ");
+    $empStmt->execute([$targetEmpId]);
+    $targetEmp = $empStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$targetEmp || !empty($targetEmp['deleted_at']) || ($targetEmp['employment_status'] ?? '') !== 'Active' || empty($targetEmp['user_id'])) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Target employee must be active and linked to an active user account.']);
+        return;
+    }
+
+    $targetUserId = (int)$targetEmp['user_id'];
+    $uChk = $db->prepare("SELECT id FROM users WHERE id = ? LIMIT 1");
+    $uChk->execute([$targetUserId]);
+    if (!$uChk->fetchColumn()) {
+        http_response_code(422);
+        echo json_encode(['message' => 'Linked user account for target employee not found.']);
+        return;
+    }
+
+    if ($scope['type'] === 'hr_admin') {
+        $authA = authorizeHrAdminTargetEmployee($db, $user, $targetEmpId, true);
+        if (empty($authA['ok'])) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Assignee is outside your reporting hierarchy.']);
+            return;
+        }
+    } elseif ($scope['type'] === 'hr_executive') {
+        $authA = function_exists('authorizeHrExecutiveTargetEmployee')
+            ? authorizeHrExecutiveTargetEmployee($db, $user, $targetEmpId, true)
+            : ['ok' => in_array($targetEmpId, $scope['allowed_emp_ids'], true)];
+        if (empty($authA['ok'])) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Assignee is outside your reporting hierarchy.']);
+            return;
+        }
+    } elseif ($scope['type'] === 'manager') {
+        if (!in_array($targetEmpId, $scope['allowed_emp_ids'], true)) {
+            http_response_code(403);
+            echo json_encode(['message' => 'Unauthorized: Assignee is outside your reporting hierarchy.']);
+            return;
+        }
+    }
+
+    $oldAssignedUserId = !empty($ticket['assigned_to']) ? (int)$ticket['assigned_to'] : 0;
+    $newStatus = ($ticket['status'] === 'Open') ? 'Assigned' : $ticket['status'];
+
+    $upd = $db->prepare("UPDATE support_tickets SET assigned_to = ?, status = ?, updated_at = NOW() WHERE id = ?");
+    $upd->execute([$targetUserId, $newStatus, $id]);
+
+    $callerUserId = (int)($scope['caller_user_id'] ?? 0);
+    if ($targetUserId !== $oldAssignedUserId && $targetUserId !== $callerUserId && function_exists('createUserNotification')) {
+        try {
+            $cleanProblem = trim(preg_replace('/\s+/', ' ', (string)($ticket['problem'] ?? '')));
+            if (strlen($cleanProblem) > 80) {
+                $cleanProblem = substr($cleanProblem, 0, 77) . '...';
+            }
+            $assignerName = trim((string)($user['name'] ?? 'Administrator'));
+            createUserNotification(
+                $db,
+                $targetUserId,
+                'helpdesk_ticket_assigned',
+                'Helpdesk Ticket Assigned',
+                "{$assignerName} assigned ticket {$ticket['ticket_number']}: {$cleanProblem}",
+                '/helpdesk',
+                [
+                    'ticket_id'   => (int)$id,
+                    'ticket_number' => $ticket['ticket_number'],
+                    'assigned_to' => $targetUserId,
+                ]
+            );
+        } catch (\Throwable $e) {
+            error_log('[Helpdesk] Failed assignment notification for ticket ' . $id . ': ' . $e->getMessage());
+        }
+    }
+
+    echo json_encode([
+        'message' => 'Ticket assigned successfully',
+        'data' => [
+            'id' => (int)$id,
+            'ticket_number' => $ticket['ticket_number'],
+            'status' => $newStatus,
+            'assigned_to' => $targetUserId,
+            'assigned_agent' => [
+                'id' => $targetUserId,
+                'first_name' => $targetEmp['first_name'],
+                'last_name' => $targetEmp['last_name'],
+            ],
+        ],
+    ]);
 });
 
 Router::get('/api/support-tickets-status-counts', function() {

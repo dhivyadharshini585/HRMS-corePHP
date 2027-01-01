@@ -7,6 +7,45 @@ require_once __DIR__ . '/core/Auth.php';
 // ONBOARDING MODULE
 // ==========================================
 
+if (!function_exists('validateOnboardingIsoDate')) {
+    /**
+     * Validates a strict YYYY-MM-DD calendar date and rejects empty, zero, or invalid dates.
+     */
+    function validateOnboardingIsoDate($rawDate): ?string {
+        if (!is_string($rawDate)) {
+            return null;
+        }
+        $trimmed = trim($rawDate);
+        if ($trimmed === '' || $trimmed === '0000-00-00' || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $trimmed)) {
+            return null;
+        }
+        $dt = DateTimeImmutable::createFromFormat('!Y-m-d', $trimmed);
+        if (!$dt || $dt->format('Y-m-d') !== $trimmed) {
+            return null;
+        }
+        return $trimmed;
+    }
+}
+
+if (!function_exists('markOnboardingInProgressIfNotStarted')) {
+    /**
+     * Transitions an onboarding record from 'Not Started' to 'In Progress'
+     * on its first successful activity, preserving started_at and terminal states.
+     */
+    function markOnboardingInProgressIfNotStarted(PDO $db, int $onboardingId): void {
+        $stmt = $db->prepare("
+            UPDATE onboardings
+            SET status = 'In Progress',
+                started_at = COALESCE(started_at, NOW()),
+                updated_at = NOW()
+            WHERE id = :id
+              AND status = 'Not Started'
+              AND deleted_at IS NULL
+        ");
+        $stmt->execute(['id' => $onboardingId]);
+    }
+}
+
 Router::get('/api/onboarding', function() {
     $db = Database::getConnection();
     if (!function_exists('requireRecruitmentPermission') || !requireRecruitmentPermission($db, 'recruitment.onboarding.view', 'Unauthorized: You do not have permission to view onboarding records.')) {
@@ -45,12 +84,14 @@ Router::get('/api/onboarding', function() {
     $query = "
         SELECT 
             o.*,
-            c.first_name, c.last_name, c.email, c.phone,
+            c.candidate_code, c.first_name, c.last_name, c.email, c.phone,
+            ol.offer_code, ol.designation as offer_designation,
             job.title as job_title,
             d.name as department_name,
             e.employee_code
         FROM onboardings o
         JOIN candidates c ON o.candidate_id = c.id
+        LEFT JOIN offer_letters ol ON o.offer_letter_id = ol.id
         LEFT JOIN job_openings job ON c.job_opening_id = job.id
         LEFT JOIN departments d ON job.department_id = d.id
         LEFT JOIN employees e ON o.employee_id = e.id
@@ -62,6 +103,26 @@ Router::get('/api/onboarding', function() {
     $stmt = $db->prepare($query);
     $stmt->execute($params);
     $results = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $results = array_map(function($row) {
+        $fullName = trim(($row['first_name'] ?? '') . ' ' . ($row['last_name'] ?? ''));
+        $row['candidate'] = [
+            'id' => $row['candidate_id'],
+            'candidate_code' => $row['candidate_code'],
+            'full_name' => $fullName,
+            'first_name' => $row['first_name'],
+            'last_name' => $row['last_name'],
+            'email' => $row['email'],
+            'phone' => $row['phone']
+        ];
+        $row['offer_letter'] = [
+            'id' => $row['offer_letter_id'],
+            'offer_code' => $row['offer_code'],
+            'designation' => $row['offer_designation'],
+            'job_opening' => ['title' => $row['job_title']]
+        ];
+        return $row;
+    }, $results);
     
     echo json_encode([
         'data' => $results,
@@ -80,7 +141,7 @@ Router::get('/api/onboarding/{id}', function($id) {
     $stmt = $db->prepare("
         SELECT 
             o.*,
-            c.first_name, c.last_name, c.email, c.phone,
+            c.candidate_code, c.first_name, c.last_name, c.email, c.phone,
             ol.offer_code,
             job.title as job_title,
             d.name as department_name,
@@ -140,6 +201,7 @@ Router::get('/api/onboarding/{id}', function($id) {
         'laptop_allocation_remarks' => $onboarding['laptop_allocation_remarks'],
         'employee_id' => $onboarding['employee_id'],
         'candidate' => [
+            'candidate_code' => $onboarding['candidate_code'],
             'full_name' => $onboarding['first_name'] . ' ' . $onboarding['last_name'],
             'email' => $onboarding['email'],
             'phone' => $onboarding['phone']
@@ -174,7 +236,7 @@ Router::post('/api/onboarding', function() {
         return;
     }
 
-    $olStmt = $db->prepare("SELECT ol.candidate_id, ol.offer_status, c.deleted_at AS candidate_deleted_at FROM offer_letters ol LEFT JOIN candidates c ON ol.candidate_id = c.id WHERE ol.id = ? AND ol.deleted_at IS NULL");
+    $olStmt = $db->prepare("SELECT ol.candidate_id, ol.offer_status, ol.joining_date, c.deleted_at AS candidate_deleted_at FROM offer_letters ol LEFT JOIN candidates c ON ol.candidate_id = c.id WHERE ol.id = ? AND ol.deleted_at IS NULL");
     $olStmt->execute([(int)$data['offer_letter_id']]);
     $offerLetter = $olStmt->fetch(PDO::FETCH_ASSOC);
 
@@ -186,6 +248,13 @@ Router::post('/api/onboarding', function() {
     if (($offerLetter['offer_status'] ?? '') !== 'Accepted') {
         http_response_code(400);
         echo json_encode(['message' => 'Onboarding can only be started for an Accepted offer letter.']);
+        return;
+    }
+
+    $joiningDate = validateOnboardingIsoDate($offerLetter['joining_date'] ?? null);
+    if ($joiningDate === null) {
+        http_response_code(400);
+        echo json_encode(['message' => 'Accepted offer letter must have a valid joining_date in YYYY-MM-DD format.']);
         return;
     }
 
@@ -206,9 +275,9 @@ Router::post('/api/onboarding', function() {
     try {
         $stmt = $db->prepare("
             INSERT INTO onboardings (candidate_id, offer_letter_id, joining_date, status, created_by, created_at)
-            VALUES (?, ?, CURRENT_DATE, 'Not Started', ?, NOW())
+            VALUES (?, ?, ?, 'Not Started', ?, NOW())
         ");
-        $stmt->execute([$offerLetter['candidate_id'], $data['offer_letter_id'], $user_id]);
+        $stmt->execute([$offerLetter['candidate_id'], $data['offer_letter_id'], $joiningDate, $user_id]);
         $onboarding_id = $db->lastInsertId();
 
         // Seed default checklist items
@@ -327,6 +396,8 @@ Router::post('/api/onboarding/{id}/checklist/{itemId}/submit', function($id, $it
         ");
         $updStmt->execute([$docId, $cItemId, $onbId]);
 
+        markOnboardingInProgressIfNotStarted($db, $onbId);
+
         $db->commit();
     } catch (\Throwable $e) {
         if ($db->inTransaction()) {
@@ -383,6 +454,7 @@ Router::put('/api/onboarding/{id}/checklist/{itemId}/verify', function($id, $ite
         WHERE id = ? AND onboarding_id = ?
     ");
     $stmt->execute([$user_id, $cItemId, $onbId]);
+    markOnboardingInProgressIfNotStarted($db, $onbId);
     echo json_encode(['message' => 'Item verified']);
 });
 
@@ -421,6 +493,7 @@ Router::put('/api/onboarding/{id}/checklist/{itemId}/reject', function($id, $ite
         WHERE id = ? AND onboarding_id = ?
     ");
     $stmt->execute([$data['remarks'] ?? '', $cItemId, $onbId]);
+    markOnboardingInProgressIfNotStarted($db, $onbId);
     echo json_encode(['message' => 'Item rejected']);
 });
 
@@ -454,6 +527,7 @@ Router::put('/api/onboarding/{id}/it-account', function($id) {
     
     $stmt = $db->prepare("UPDATE onboardings SET it_account_status = ?, it_account_remarks = ? WHERE id = ? AND deleted_at IS NULL");
     $stmt->execute([$newStatus, $data['remarks'] ?? '', $onbId]);
+    markOnboardingInProgressIfNotStarted($db, $onbId);
     echo json_encode(['message' => 'IT Account tracking updated']);
 });
 
@@ -487,6 +561,7 @@ Router::put('/api/onboarding/{id}/laptop-allocation', function($id) {
     
     $stmt = $db->prepare("UPDATE onboardings SET laptop_allocation_status = ?, laptop_allocation_remarks = ? WHERE id = ? AND deleted_at IS NULL");
     $stmt->execute([$newStatus, $data['remarks'] ?? '', $onbId]);
+    markOnboardingInProgressIfNotStarted($db, $onbId);
     echo json_encode(['message' => 'Laptop Allocation tracking updated']);
 });
 
@@ -503,7 +578,7 @@ Router::post('/api/onboarding/{id}/create-employee', function($id) {
     }
     $onbId = (int)$id;
     
-    $stmt = $db->prepare("SELECT o.status AS onb_status, o.employee_id AS existing_employee_id, c.* FROM onboardings o JOIN candidates c ON o.candidate_id = c.id WHERE o.id = ? AND o.deleted_at IS NULL AND c.deleted_at IS NULL");
+    $stmt = $db->prepare("SELECT o.status AS onb_status, o.employee_id AS existing_employee_id, o.joining_date AS onb_joining_date, c.* FROM onboardings o JOIN candidates c ON o.candidate_id = c.id WHERE o.id = ? AND o.deleted_at IS NULL AND c.deleted_at IS NULL");
     $stmt->execute([$onbId]);
     $candidate = $stmt->fetch(PDO::FETCH_ASSOC);
     
@@ -532,20 +607,29 @@ Router::post('/api/onboarding/{id}/create-employee', function($id) {
         if ($existingEmp) {
             $empId = $existingEmp['id'];
         } else {
+            $joiningDate = validateOnboardingIsoDate($candidate['onb_joining_date'] ?? null);
+            if ($joiningDate === null) {
+                $db->rollBack();
+                http_response_code(400);
+                echo json_encode(['message' => 'Onboarding record must have a valid joining_date in YYYY-MM-DD format before creating an employee.']);
+                return;
+            }
             $empStmt = $db->prepare("
                 INSERT INTO employees (first_name, last_name, email, phone, designation_id, department_id, employee_code, employment_status, date_of_joining, created_at)
-                VALUES (?, ?, ?, ?, (SELECT designation_id FROM job_openings WHERE id = ?), (SELECT department_id FROM job_openings WHERE id = ?), ?, 'Active', CURRENT_DATE, NOW())
+                VALUES (?, ?, ?, ?, (SELECT designation_id FROM job_openings WHERE id = ?), (SELECT department_id FROM job_openings WHERE id = ?), ?, 'Active', ?, NOW())
             ");
             $empCode = 'EMP-' . str_pad((string)random_int(1000, 9999), 4, '0', STR_PAD_LEFT);
             $empStmt->execute([
                 $candidate['first_name'], $candidate['last_name'], $candidate['email'], $candidate['phone'], 
-                $candidate['job_opening_id'], $candidate['job_opening_id'], $empCode
+                $candidate['job_opening_id'], $candidate['job_opening_id'], $empCode, $joiningDate
             ]);
             $empId = $db->lastInsertId();
         }
         
         $updStmt = $db->prepare("UPDATE onboardings SET employee_id = ?, updated_at = NOW() WHERE id = ? AND deleted_at IS NULL");
         $updStmt->execute([$empId, $onbId]);
+
+        markOnboardingInProgressIfNotStarted($db, $onbId);
         
         $db->commit();
         echo json_encode(['message' => 'Employee record linked successfully', 'employee_id' => $empId]);
